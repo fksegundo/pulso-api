@@ -17,15 +17,27 @@ use crate::webhook::deliver_once;
 
 #[derive(Deserialize, utoipa::IntoParams)]
 pub struct EventsQuery {
-    /// filtra por conversa (campo `chat` do evento)
+    /// Only events whose `chat` field matches this JID.
     pub chat: Option<String>,
-    /// CSV de nomes (`message,receipt,...`); vazio = todos
+    /// CSV of event names (`message,receipt,...`). Empty = all events.
     pub events: Option<String>,
 }
 
 #[utoipa::path(
     get, path = "/instances/{id}/events", params(EventsQuery),
-    responses((status = 200, description = "Stream SSE de eventos da instância")),
+    summary = "Subscribe to live events (SSE)",
+    description = "Server-Sent Events stream of everything happening in the instance: `qr`, `pair_success`, `connected`, `disconnected`, `logged_out`, `message`, `receipt`, `chatstate` etc.\n\
+\n\
+Each SSE event is named after the event type and the `data` is a JSON object with at least `event`, `instance`, `ts` plus type-specific fields (`chat`, sender, message payloads). `chat`/`events` query params filter server-side.\n\
+\n\
+```bash\n\
+curl -N -H \"Authorization: Bearer $TOKEN\" \\
+  \"localhost:8080/instances/store-1/events?events=message,receipt\"\n\
+```\n\
+\n\
+**Scope:** `events:subscribe`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "SSE stream of instance events", content_type = "text/event-stream")),
     tag = "events", security(("bearer" = ["events:subscribe"]), ("api_key" = []))
 )]
 pub async fn sse(
@@ -78,7 +90,13 @@ pub async fn sse(
 
 #[utoipa::path(
     post, path = "/instances/{id}/webhook/test",
-    responses((status = 200, description = "Evento de teste entregue (ou erro de entrega)")),
+    summary = "Send a test webhook delivery",
+    description = "Delivers a synthetic `test` event to the configured webhook **once** (no retry) and reports the outcome — handy for validating URL, firewall and signature verification. Signed exactly like real deliveries when `webhook_secret` is set. **Scope:** `events:subscribe`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses(
+        (status = 200, description = "Test delivery result"),
+        (status = 409, description = "Instance has no webhook_url configured"),
+    ),
     tag = "events", security(("bearer" = ["events:subscribe"]), ("api_key" = []))
 )]
 pub async fn webhook_test(

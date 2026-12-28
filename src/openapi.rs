@@ -11,7 +11,37 @@ use crate::{auth::routes as a, routes::*};
     info(
         title = "pulso-api",
         version = "0.1.0",
-        description = "API HTTP multi-conta para WhatsApp (Pulso). Autenticação: OAuth2 client_credentials (Bearer JWT) ou `X-API-Key`/`Bearer` com `pk_<id>.<secret>`."
+        description = "Multi-account WhatsApp HTTP API built on [pulso](https://github.com/fksegundo/pulso), in the style of Evolution API.\n\
+\n\
+## Authentication\n\
+Two credential types share the same authorization engine:\n\
+- **OAuth2 JWT** — `POST /oauth/token` (`client_credentials`), then `Authorization: Bearer <jwt>`. Short-lived, real-time revocable.\n\
+- **Scoped API keys** — `X-API-Key: pk_<id>.<secret>` (or the same value as a Bearer token). Long-lived, optional expiry.\n\
+\n\
+## Scopes\n\
+`admin`, `instances:read`, `instances:write`, `messages:send`, `messages:read`, `groups:write`, `events:subscribe`.\n\
+Credentials also carry an instance allowlist (`[\"*\"]` or explicit ids) — a request fails with 403 when the target instance is not allowed, even with the right scope.\n\
+\n\
+## Errors\n\
+`{\"error\":{\"message\":\"...\"}}` with idiomatic status codes: 400 invalid input, 401 bad/expired/revoked credential,\n\
+403 missing scope or instance not allowed, 404 unknown instance, 409 wrong instance state (not connected, not pairing), 502 WhatsApp upstream failure.\n\
+\n\
+## Events\n\
+Live data comes two ways: **SSE** (`GET /instances/{id}/events`) for server-side consumers, and **webhooks** signed with\n\
+HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) with exponential-backoff retries.\n\
+\n\
+> Unofficial client — not affiliated with Meta/WhatsApp. Accounts can be banned; use a secondary number.",
+        license(name = "MIT", url = "https://github.com/fksegundo/pulso-api/blob/main/LICENSE"),
+        contact(name = "pulso-api repository", url = "https://github.com/fksegundo/pulso-api")
+    ),
+    tags(
+        (name = "auth", description = "OAuth2 token issuance"),
+        (name = "admin", description = "Credential management and audit — requires the `admin` scope"),
+        (name = "instances", description = "Multi-account lifecycle: create, pair, connect, wipe"),
+        (name = "messages", description = "Sending: text, media, reactions, edits, revocations"),
+        (name = "chats", description = "Reading: chat list, local history, FTS5 search, backfill"),
+        (name = "groups", description = "Group creation, membership and subject"),
+        (name = "events", description = "Real-time delivery: SSE streams and webhook testing"),
     ),
     paths(
         a::token,

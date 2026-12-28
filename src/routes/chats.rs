@@ -15,7 +15,10 @@ fn store_err(e: rz_store::StoreError) -> ApiError {
 
 #[utoipa::path(
     get, path = "/instances/{id}/chats",
-    responses((status = 200, description = "Conversas (ordenadas por pin/recência)")),
+    summary = "List chats",
+    description = "Returns the instance's conversations from the local store, pinned first then most recent. Each summary carries the JID, display name, last message preview, unread count and timestamps. Populated by the initial pairing sync and by live traffic. **Scope:** `messages:read`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Chats ordered by pin/recency")),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
 )]
 pub async fn list(
@@ -31,14 +34,18 @@ pub async fn list(
 
 #[derive(Deserialize, utoipa::IntoParams)]
 pub struct MessagesQuery {
+    /// Page size (default 50, max 500).
     pub limit: Option<u32>,
-    /// unix epoch — só mensagens anteriores
+    /// Unix epoch — only messages older than this (pagination cursor).
     pub before: Option<i64>,
 }
 
 #[utoipa::path(
     get, path = "/instances/{id}/chats/{jid}/messages", params(MessagesQuery),
-    responses((status = 200, description = "Mensagens da conversa, mais novas primeiro")),
+    summary = "Read chat history",
+    description = "Paginated local history of one conversation, newest first. Use the oldest returned message's timestamp as the `before` cursor for the next page. History depth depends on what the phone synced at pairing plus what arrived since; use `POST .../backfill` to pull more from the phone. **Scope:** `messages:read`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID (`...@s.whatsapp.net` or `...@g.us`)")),
+    responses((status = 200, description = "Chat messages, newest first")),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
 )]
 pub async fn messages(
@@ -58,14 +65,20 @@ pub async fn messages(
 
 #[derive(Deserialize, utoipa::IntoParams)]
 pub struct SearchQuery {
+    /// FTS5 query text (`word`, `"exact phrase"`, `foo AND bar`).
     pub q: String,
+    /// Restrict the search to one chat JID.
     pub chat: Option<String>,
+    /// Max results (default 20, max 200).
     pub limit: Option<u32>,
 }
 
 #[utoipa::path(
     get, path = "/instances/{id}/messages/search", params(SearchQuery),
-    responses((status = 200, description = "Mensagens encontradas")),
+    summary = "Search messages (FTS5)",
+    description = "Full-text search over locally stored messages using SQLite FTS5 — optionally restricted to a single chat. Only message text is indexed, never media contents. **Scope:** `messages:read`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Matching messages")),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
 )]
 pub async fn search(
@@ -92,7 +105,15 @@ pub async fn search(
 
 #[utoipa::path(
     post, path = "/instances/{id}/chats/{jid}/backfill",
-    responses((status = 200, description = "History sync sob demanda solicitado")),
+    summary = "Request on-demand backfill",
+    description = "Asks the paired phone for ~50 older messages of this chat (WhatsApp `HISTORY_SYNC_ON_DEMAND`). Requires at least one locally stored message to anchor the request — brand-new empty chats cannot be backfilled.\n\
+\n\
+The response only confirms the request was sent; the actual history arrives asynchronously as `message` events (and lands in the store) seconds to minutes later, depending on the phone being awake. **Scope:** `messages:read`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID")),
+    responses(
+        (status = 200, description = "On-demand history sync requested"),
+        (status = 409, description = "Chat has no anchor message"),
+    ),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
 )]
 pub async fn backfill(

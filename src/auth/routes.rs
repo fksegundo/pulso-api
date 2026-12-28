@@ -13,15 +13,25 @@ use crate::state::AppState;
 
 #[derive(Deserialize, ToSchema)]
 pub struct TokenRequest {
+    /// Must be `client_credentials`.
+    #[schema(example = "client_credentials")]
     pub grant_type: String,
+    /// OAuth client id issued by `POST /admin/clients` (or the bootstrap admin).
+    #[schema(example = "admin")]
     pub client_id: String,
+    /// Client secret shown once at creation time.
     pub client_secret: String,
 }
 
 #[derive(serde::Serialize, ToSchema)]
 pub struct TokenResponse {
+    /// HS256 JWT. Send as `Authorization: Bearer <token>`.
     pub access_token: String,
+    /// Always `Bearer`.
+    #[schema(example = "Bearer")]
     pub token_type: String,
+    /// Token lifetime in seconds (`PULSO_TOKEN_TTL_SECS`, default 900).
+    #[schema(example = 900)]
     pub expires_in: u64,
 }
 
@@ -47,9 +57,21 @@ async fn parse_token_request(req: Request) -> ApiResult<TokenRequest> {
 #[utoipa::path(
     post, path = "/oauth/token",
     request_body = TokenRequest,
+    summary = "Issue an access token",
+    description = "OAuth2 `client_credentials` grant. Accepts JSON **or** `application/x-www-form-urlencoded`.\n\
+\n\
+The returned JWT carries `sub`, `scopes`, `instances`, `iat` and `exp` claims and must be sent as `Authorization: Bearer <token>`.\n\
+\n\
+Tokens are validated against the database on every request: revoking the client (DELETE `/admin/clients/{id}`) invalidates its tokens **immediately**, before expiry.
+```bash
+curl -s localhost:8080/oauth/token \\
+  -d grant_type=client_credentials \\
+  -d client_id=admin -d client_secret=<secret>
+```",
     responses(
-        (status = 200, description = "Token emitido", body = TokenResponse),
-        (status = 401, description = "Credenciais inválidas"),
+        (status = 200, description = "Token issued", body = TokenResponse),
+        (status = 400, description = "Invalid payload or wrong `grant_type`"),
+        (status = 401, description = "Invalid or revoked credentials"),
     ),
     tag = "auth"
 )]
@@ -81,25 +103,40 @@ pub async fn token(State(state): State<AppState>, req: Request) -> ApiResult<Jso
 
 #[derive(Deserialize, ToSchema)]
 pub struct CreateClient {
+    /// Human-readable label (audit trail).
+    #[schema(example = "erp-integration")]
     pub name: String,
-    /// `None`/vazio = todos os escopos? não — padrão seguro: somente os listados
+    /// Granted scopes. Empty means **no scopes** (safe default). Valid values:
+    /// `admin`, `instances:read`, `instances:write`, `messages:send`,
+    /// `messages:read`, `groups:write`, `events:subscribe`.
     #[serde(default)]
+    #[schema(example = json!(["instances:read", "messages:send"]))]
     pub scopes: Vec<String>,
+    /// Instance allowlist. Empty or `["*"]` means every instance.
     #[serde(default)]
+    #[schema(example = json!(["*"]))]
     pub instances: Vec<String>,
-    /// ids/segredos fixos são usados só no bootstrap interno
+    /// Optional fixed credentials (both or neither). When omitted a random
+    /// pair is generated and returned once.
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
 pub struct CreateApiKey {
+    /// Human-readable label (audit trail).
+    #[schema(example = "ci-bot")]
     pub name: String,
+    /// Granted scopes (same vocabulary as OAuth clients).
     #[serde(default)]
+    #[schema(example = json!(["messages:send"]))]
     pub scopes: Vec<String>,
+    /// Instance allowlist. Empty or `["*"]` means every instance.
     #[serde(default)]
+    #[schema(example = json!(["store-1"]))]
     pub instances: Vec<String>,
-    /// unix epoch opcional
+    /// Optional expiry as unix epoch seconds. Expired keys are rejected with 401.
+    #[schema(example = 1893456000)]
     pub expires_at: Option<i64>,
 }
 
@@ -133,7 +170,13 @@ pub fn bootstrap_admin(
 #[utoipa::path(
     post, path = "/admin/clients",
     request_body = CreateClient,
-    responses((status = 200, description = "Cliente criado; segredo exibido uma única vez")),
+    summary = "Create OAuth client",
+    description = "Creates a `client_credentials` OAuth client. **The secret is returned only in this response** — store it now. Secrets are persisted as Argon2id hashes. Requires the `admin` scope; the action is recorded in the audit trail.",
+    responses(
+        (status = 200, description = "Client created; secret shown exactly once"),
+        (status = 400, description = "Unknown scope or mismatched fixed credentials"),
+        (status = 403, description = "Missing `admin` scope"),
+    ),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn create_client(
@@ -171,7 +214,9 @@ pub async fn create_client(
 
 #[utoipa::path(
     get, path = "/admin/clients",
-    responses((status = 200, description = "Clientes OAuth")),
+    summary = "List OAuth clients",
+    description = "Lists every OAuth client with id, name, scopes, instance allowlist and revocation status. Secrets are never included.",
+    responses((status = 200, description = "OAuth clients"), (status = 403, description = "Missing `admin` scope")),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn list_clients(
@@ -184,7 +229,13 @@ pub async fn list_clients(
 
 #[utoipa::path(
     delete, path = "/admin/clients/{id}",
-    responses((status = 200, description = "Cliente revogado")),
+    summary = "Revoke OAuth client",
+    description = "Revokes a client. Effective immediately: outstanding JWTs of this client start failing with 401 on the next request.",
+    params(("id" = String, Path, description = "Client id")),
+    responses(
+        (status = 200, description = "Client revoked"),
+        (status = 404, description = "Client not found or already revoked"),
+    ),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn revoke_client(
@@ -205,7 +256,14 @@ pub async fn revoke_client(
 #[utoipa::path(
     post, path = "/admin/api-keys",
     request_body = CreateApiKey,
-    responses((status = 200, description = "API key criada; chave exibida uma única vez")),
+    summary = "Create scoped API key",
+    description = "Creates a long-lived scoped API key in the format `pk_<id>.<secret>`. **The key is returned only in this response** — only its SHA-256 is persisted.\n\
+\n\
+Use it either as `X-API-Key: pk_<id>.<secret>` or `Authorization: Bearer pk_<id>.<secret>` — both go through the same authorization engine as JWTs.",
+    responses(
+        (status = 200, description = "API key created; secret shown exactly once"),
+        (status = 400, description = "Unknown scope or past `expires_at`"),
+    ),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn create_api_key(
@@ -239,7 +297,9 @@ pub async fn create_api_key(
 
 #[utoipa::path(
     get, path = "/admin/api-keys",
-    responses((status = 200, description = "API keys")),
+    summary = "List API keys",
+    description = "Lists every API key with id, name, scopes, instance allowlist, expiry and revocation status. Key material is never included.",
+    responses((status = 200, description = "API keys"), (status = 403, description = "Missing `admin` scope")),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn list_api_keys(
@@ -252,7 +312,13 @@ pub async fn list_api_keys(
 
 #[utoipa::path(
     delete, path = "/admin/api-keys/{id}",
-    responses((status = 200, description = "API key revogada")),
+    summary = "Revoke API key",
+    description = "Revokes an API key. Effective immediately — subsequent requests with it fail with 401.",
+    params(("id" = String, Path, description = "API key id (the `pk_<id>` part)")),
+    responses(
+        (status = 200, description = "API key revoked"),
+        (status = 404, description = "Key not found or already revoked"),
+    ),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn revoke_api_key(
@@ -272,8 +338,10 @@ pub async fn revoke_api_key(
 
 #[utoipa::path(
     get, path = "/admin/audit",
-    params(("limit" = Option<u32>, Query, description = "máximo de entradas (padrão 100)")),
-    responses((status = 200, description = "Trilha de auditoria")),
+    summary = "Read the audit trail",
+    description = "Returns the most recent administrative actions (token issuance, credential management, instance lifecycle), newest first. Each entry has `ts`, `actor`, `action` and `target`.",
+    params(("limit" = Option<u32>, Query, description = "maximum entries (default 100, max 1000)")),
+    responses((status = 200, description = "Audit trail entries")),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
 pub async fn audit(

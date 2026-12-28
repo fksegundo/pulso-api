@@ -18,14 +18,22 @@ use crate::webhook::WebhookCfg;
 
 #[derive(Deserialize, ToSchema)]
 pub struct CreateInstance {
-    /// `[a-z0-9_-]{2,48}`; ausente = gerado (`i_<hex>`)
+    /// `[a-z0-9_-]{2,48}` — becomes the directory name under
+    /// `$PULSO_DATA_DIR/instances/`. Omitted = generated (`i_<hex>`).
+    #[schema(example = "store-1")]
     pub id: Option<String>,
+    /// http(s) endpoint that receives instance events.
+    #[schema(example = "https://me.example/hooks/whatsapp")]
     pub webhook_url: Option<String>,
-    /// nunca devolvido pelas respostas
+    /// HMAC-SHA256 secret used to sign webhook deliveries. Never returned by the API.
     pub webhook_secret: Option<String>,
+    /// Event names the webhook receives (empty = all). E.g. `["message", "receipt"]`.
     #[serde(default)]
+    #[schema(example = json!([]))]
     pub events: Vec<String>,
+    /// Connect to WhatsApp right after creation (starts pairing when unpaired).
     #[serde(default = "default_true")]
+    #[schema(example = true)]
     pub auto_connect: bool,
 }
 
@@ -35,9 +43,13 @@ fn default_true() -> bool {
 
 #[derive(Deserialize, ToSchema)]
 pub struct UpdateInstance {
+    /// Absent = unchanged; `null` = clear the webhook.
     pub webhook_url: Option<Option<String>>,
+    /// Absent = unchanged; `null` = stop signing deliveries.
     pub webhook_secret: Option<Option<String>>,
+    /// Absent = unchanged. Empty array = receive all events.
     pub events: Option<Vec<String>>,
+    /// Absent = unchanged.
     pub auto_connect: Option<bool>,
 }
 
@@ -67,7 +79,18 @@ fn instance_json(row: &InstanceRow, handle: Option<&Arc<InstanceHandle>>) -> Val
 
 #[utoipa::path(
     post, path = "/instances", request_body = CreateInstance,
-    responses((status = 200, description = "Instância criada")),
+    summary = "Create instance",
+    description = "Creates an isolated WhatsApp account slot. The instance gets its own directory `$PULSO_DATA_DIR/instances/<id>/` with a `flock`-locked `session.db` — it is opened immediately, so an id collision with a running instance fails fast.\n\
+\n\
+With `auto_connect` (default) the client connects to WhatsApp right away; unpaired instances enter the `qr` state and the pairing code becomes available at `GET /instances/{id}/qr`.\n\
+\n\
+**Scope:** `instances:write`. The credential must also be allowed on the instance id (or hold `[\"*\"]`).",
+    responses(
+        (status = 200, description = "Instance created"),
+        (status = 400, description = "Invalid id or webhook_url"),
+        (status = 403, description = "Missing scope or instance not allowed"),
+        (status = 409, description = "Id already exists"),
+    ),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn create(
@@ -111,7 +134,9 @@ pub async fn create(
 
 #[utoipa::path(
     get, path = "/instances",
-    responses((status = 200, description = "Instâncias visíveis à credencial")),
+    summary = "List instances",
+    description = "Lists instances visible to the credential (admins see all). Each entry carries `state` (`disconnected` / `qr` / `connected` / `logged_out`), pairing status, the linked device (`me`) and the webhook configuration. **Scope:** `instances:read`.",
+    responses((status = 200, description = "Instances visible to the credential")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn list(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<Vec<Value>>> {
@@ -130,7 +155,10 @@ pub async fn list(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<V
 
 #[utoipa::path(
     get, path = "/instances/{id}",
-    responses((status = 200, description = "Detalhes da instância"), (status = 404)),
+    summary = "Get instance",
+    description = "Details of a single instance, same shape as the list entries. **Scope:** `instances:read`.",
+    params(("id" = String, Path, description = "Instance id", example = "store-1")),
+    responses((status = 200, description = "Instance details"), (status = 404, description = "Instance not found")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn get_one(
@@ -149,7 +177,10 @@ pub async fn get_one(
 
 #[utoipa::path(
     patch, path = "/instances/{id}", request_body = UpdateInstance,
-    responses((status = 200, description = "Instância atualizada")),
+    summary = "Update instance",
+    description = "Partially updates webhook configuration and `auto_connect`. Absent fields are unchanged; explicit `null` clears `webhook_url`/`webhook_secret`. The webhook dispatcher picks up the new configuration without restarting. **Scope:** `instances:write`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Instance updated"), (status = 404, description = "Instance not found")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn update(
@@ -194,7 +225,10 @@ pub async fn update(
 
 #[utoipa::path(
     delete, path = "/instances/{id}",
-    responses((status = 200, description = "Instância removida (diretório apagado)")),
+    summary = "Delete instance",
+    description = "Disconnects, releases the `flock` lock and **erases the whole instance directory** — session keys, chat history and media included. This is irreversible; the WhatsApp linked-device session is **not** revoked server-side (use `POST .../logout` first if you want that). **Scope:** `instances:write`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Instance removed (directory erased)"), (status = 404, description = "Instance not found")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn remove(
@@ -224,7 +258,15 @@ pub async fn remove(
 
 #[utoipa::path(
     get, path = "/instances/{id}/qr",
-    responses((status = 200, description = "QR atual (expira em ~20s)"), (status = 409)),
+    summary = "Get pairing QR code",
+    description = "Returns the current pairing code both as the raw string (`qr` — compose it into any QR renderer) and as a ready-made SVG. Codes rotate roughly every 20s while pairing; `age_secs` tells how old this one is. Poll this endpoint or subscribe to `qr` events over SSE.\n\
+\n\
+Fails with 409 unless the instance is in the `qr` state. **Scope:** `instances:read`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses(
+        (status = 200, description = "Current QR (expires in ~20s)"),
+        (status = 409, description = "Instance is not in pairing state"),
+    ),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn qr(
@@ -252,7 +294,10 @@ pub async fn qr(
 
 #[utoipa::path(
     post, path = "/instances/{id}/connect",
-    responses((status = 200, description = "Conexão iniciada em background")),
+    summary = "Connect instance",
+    description = "Starts the WhatsApp connection in the background. Unpaired instances go to the `qr` state; paired ones go straight to `connected` after the initial sync. **Scope:** `instances:write`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Connection started in background")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn connect(
@@ -271,7 +316,10 @@ pub async fn connect(
 
 #[utoipa::path(
     post, path = "/instances/{id}/disconnect",
-    responses((status = 200, description = "Desconectado")),
+    summary = "Disconnect instance",
+    description = "Closes the WhatsApp connection and **inhibits the auto-reconnect driver** — the instance stays offline until `connect` is called (or the process restarts with `auto_connect`). Session keys are preserved. **Scope:** `instances:write`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Disconnected")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn disconnect(
@@ -290,7 +338,10 @@ pub async fn disconnect(
 
 #[utoipa::path(
     post, path = "/instances/{id}/logout",
-    responses((status = 200, description = "Sessão apagada — parear de novo")),
+    summary = "Log out instance",
+    description = "Disconnects and wipes the local account credentials — the phone shows the linked device as logged out. To use the instance again a new QR pairing is required. Chat history in the store is preserved; only key material is wiped. **Scope:** `instances:write`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Session wiped — pair again")),
     tag = "instances", security(("bearer" = []), ("api_key" = []))
 )]
 pub async fn logout(

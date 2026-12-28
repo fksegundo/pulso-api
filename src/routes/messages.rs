@@ -30,16 +30,31 @@ fn upstream(e: rz_client::ClientError) -> ApiError {
 
 #[derive(Deserialize, ToSchema)]
 pub struct SendText {
-    /// número (`5511...`), `jid@s.whatsapp.net` ou `...@g.us`
+    /// Bare digits (`5511999999999`), full JID (`...@s.whatsapp.net`) or group (`...@g.us`).
+    #[schema(example = "5511999999999")]
     pub to: String,
+    /// UTF-8 text body.
+    #[schema(example = "Hello from pulso-api")]
     pub text: String,
-    /// stanza id da mensagem respondida
+    /// Stanza id of the message being replied to (quoted reply).
     pub reply_to: Option<String>,
 }
 
 #[utoipa::path(
     post, path = "/instances/{id}/messages/text", request_body = SendText,
-    responses((status = 200, description = "Mensagem enviada; devolve o stanza id")),
+    summary = "Send text message",
+    description = "Sends a text message (optionally as a quoted reply) and returns the assigned stanza id.\n\
+\n\
+Delivery is end-to-end encrypted per device. A 200 means the server accepted the stanza — actual delivery is tracked by `receipt` events over SSE/webhook.\n\
+\n\
+**Scope:** `messages:send`. Fails with 409 when the instance is not connected/paired.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses(
+        (status = 200, description = "Message sent; returns the stanza id"),
+        (status = 400, description = "Invalid JID"),
+        (status = 409, description = "Instance not connected/paired"),
+        (status = 502, description = "WhatsApp upstream error"),
+    ),
     tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
 )]
 pub async fn send_text(
@@ -69,16 +84,24 @@ pub async fn send_text(
 
 #[derive(Deserialize, ToSchema)]
 pub struct SendMedia {
+    /// Same JID rules as text messages.
+    #[schema(example = "5511999999999")]
     pub to: String,
-    /// `image` | `video` | `audio` | `ptt` | `document` | `sticker`
+    /// `image` | `video` | `audio` | `ptt` (voice note) | `document` | `sticker` (webp).
+    #[schema(example = "image")]
     pub kind: String,
-    /// conteúdo em base64 (alternativa a `url`)
+    /// Media bytes in base64 (alternative to `url`). Max 64 MB after decoding.
     pub base64: Option<String>,
-    /// URL http(s) para baixar a mídia (alternativa a `base64`)
+    /// http(s) URL the server downloads the media from (alternative to `base64`).
+    #[schema(example = "https://me.example/banner.jpg")]
     pub url: Option<String>,
-    /// inferido de `filename`/extensão quando ausente
+    /// Inferred from `filename` extension when absent.
+    #[schema(example = "image/jpeg")]
     pub mimetype: Option<String>,
+    /// Caption shown below the media (not used by `sticker`/`ptt`).
     pub caption: Option<String>,
+    /// File name for `document` kind; also feeds mimetype inference.
+    #[schema(example = "banner.jpg")]
     pub filename: Option<String>,
 }
 
@@ -129,7 +152,18 @@ async fn resolve_media(http: &reqwest::Client, body: &SendMedia) -> ApiResult<(V
 
 #[utoipa::path(
     post, path = "/instances/{id}/messages/media", request_body = SendMedia,
-    responses((status = 200, description = "Mídia enviada")),
+    summary = "Send media message",
+    description = "Sends image, video, audio, voice note (`ptt`), document or sticker. Provide the content either inline as `base64` or as an http(s) `url` the server downloads.\n\
+\n\
+Notes by kind: `image`/`video` get inline previews; `ptt` renders as a playable voice note; `sticker` expects webp; `document` uses `filename` for the attachment name.\n\
+\n\
+**Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses(
+        (status = 200, description = "Media sent; returns the stanza id"),
+        (status = 400, description = "Invalid kind/base64/url, or media over 64 MB"),
+        (status = 409, description = "Instance not connected/paired"),
+    ),
     tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
 )]
 pub async fn send_media(
@@ -166,18 +200,26 @@ pub async fn send_media(
 
 #[derive(Deserialize, ToSchema)]
 pub struct React {
+    /// Chat where the target message lives.
+    #[schema(example = "5511999999999")]
     pub to: String,
+    /// Stanza id of the message to react to.
     pub msg_id: String,
-    /// vazio remove a reação
+    /// Single emoji. Empty string removes the reaction.
+    #[schema(example = "\u{1f44d}")]
     pub emoji: String,
-    /// em grupos: autor da mensagem original (default: o próprio chat)
+    /// In groups: author of the original message (defaults to the chat itself for DMs).
     pub target_sender: Option<String>,
+    /// Whether the target message was sent by this instance (default true).
     pub from_me: Option<bool>,
 }
 
 #[utoipa::path(
     post, path = "/instances/{id}/messages/react", request_body = React,
-    responses((status = 200, description = "Reação enviada")),
+    summary = "React to a message",
+    description = "Adds or removes (empty `emoji`) a reaction. In groups pass `target_sender` with the original author so devices can key the reaction correctly. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Reaction sent"), (status = 409, description = "Instance not connected/paired")),
     tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
 )]
 pub async fn react(
@@ -208,14 +250,20 @@ pub async fn react(
 
 #[derive(Deserialize, ToSchema)]
 pub struct Edit {
+    #[schema(example = "5511999999999")]
     pub to: String,
+    /// Stanza id of **your own** message to edit.
     pub msg_id: String,
+    /// Replacement text.
     pub text: String,
 }
 
 #[utoipa::path(
     post, path = "/instances/{id}/messages/edit", request_body = Edit,
-    responses((status = 200, description = "Edição enviada")),
+    summary = "Edit a message",
+    description = "Edits one of the instance's own messages. WhatsApp only allows editing your own messages within a limited time window (~15 minutes). **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Edit sent"), (status = 409, description = "Instance not connected/paired")),
     tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
 )]
 pub async fn edit(
@@ -235,9 +283,13 @@ pub async fn edit(
 
 #[derive(Deserialize, ToSchema)]
 pub struct Revoke {
+    #[schema(example = "5511999999999")]
     pub to: String,
+    /// Stanza id of the message to delete for everyone.
     pub msg_id: String,
+    /// Must be true — only own messages can be revoked (kept for forward compatibility).
     #[serde(default = "default_from_me")]
+    #[schema(example = true)]
     pub from_me: bool,
 }
 
@@ -247,7 +299,10 @@ fn default_from_me() -> bool {
 
 #[utoipa::path(
     post, path = "/instances/{id}/messages/revoke", request_body = Revoke,
-    responses((status = 200, description = "Revogação enviada")),
+    summary = "Revoke a message (delete for everyone)",
+    description = "Deletes a message for everyone in the chat (\"apagar para todos\"). Only works for messages sent by this instance within WhatsApp's time window. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Revocation sent"), (status = 409, description = "Instance not connected/paired")),
     tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
 )]
 pub async fn revoke(
