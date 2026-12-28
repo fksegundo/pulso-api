@@ -6,7 +6,6 @@ use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
-use utoipa_scalar::Servable;
 
 use crate::config::Config;
 use crate::db::Db;
@@ -105,10 +104,10 @@ pub fn build_router(state: AppState) -> Router {
             "/openapi.json",
             get(|| async { axum::Json(crate::openapi::doc_json()) }),
         )
-        .merge(utoipa_scalar::Scalar::with_url(
+        .route(
             "/docs",
-            crate::openapi::doc(),
-        ))
+            get(|| async { axum::response::Html(include_str!("../ui/docs.html")) }),
+        )
         // saúde
         .route("/healthz", get(|| async { "ok" }))
         .layer(TraceLayer::new_for_http())
@@ -124,6 +123,24 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/ui/",
             get(|| async { axum::response::Redirect::to("/ui") }),
+        )
+        .route(
+            "/ui/onest-latin.woff2",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "font/woff2")],
+                    include_bytes!("../ui/onest-latin.woff2").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/ui/pulso-icon.svg",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../ui/pulso-icon.svg"),
+                )
+            }),
         )
     } else {
         app

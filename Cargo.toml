@@ -35,7 +35,6 @@ base64 = "0.22"
 getrandom = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-scalar = { version = "0.3", features = ["axum"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde_urlencoded = "0.7"
 mime_guess = "2"

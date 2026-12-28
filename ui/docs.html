@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1e1f29">
+<title>pulso-api — API reference</title>
+<style>
+  body { margin: 0; background: #1e1f29; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0"></script>
+<script>
+  Scalar.createApiReference('#app', {
+    url: '/openapi.json',
+    theme: 'purple',
+    layout: 'modern',
+    darkMode: true,
+    showDeveloperTools: 'never',
+    customCss: ':root { --scalar-font: "Onest", system-ui, sans-serif; }',
+  });
+</script>
+</body>
+</html>
