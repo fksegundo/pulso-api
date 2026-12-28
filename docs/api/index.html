@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>pulso-api — API reference</title>
+  <meta name="description" content="Interactive OpenAPI 3.1 reference for pulso-api, the multi-account WhatsApp HTTP API." />
+  <meta name="theme-color" content="#1e1f29" />
+  <link rel="icon" type="image/svg+xml" href="../assets/pulso-icon.svg" />
+  <link rel="preload" href="../assets/onest-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <style>
+    @font-face {
+      font-family: "Onest";
+      src: url("../assets/onest-latin.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    :root {
+      --rail: #191a21; --canvas: #1e1f29; --surface: #282a36; --elevated: #343746;
+      --border: #3b3e52; --fg: #f8f8f2; --fg-secondary: #b6c0e0; --fg-muted: #6272a4;
+      --purple: #bd93f9; --cyan: #8be9fd;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font: 400 1rem/1.6 "Onest", system-ui, sans-serif; background: var(--canvas); color: var(--fg); }
+    .site-header { position: sticky; top: 0; z-index: 100; background: var(--rail); border-bottom: 1px solid var(--border); }
+    .nav { display: flex; align-items: center; gap: 32px; height: 56px; width: min(1400px, 100% - 40px); margin-inline: auto; }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 750; font-size: 1.05rem; text-decoration: none; color: var(--fg); }
+    .nav nav { display: flex; gap: 22px; font-size: .92rem; }
+    .nav nav a, .gh { color: var(--fg-secondary); text-decoration: none; }
+    .nav nav a:hover, .gh:hover { color: var(--fg); }
+    .nav nav a.on { color: var(--purple); }
+    .nav-end { margin-left: auto; display: flex; align-items: center; gap: 16px; font-size: .92rem; }
+    .lang { display: flex; padding: 3px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+    .lang button { min-width: 36px; padding: 4px 8px; border: 0; border-radius: 7px; background: none; color: var(--fg-secondary); font: 600 .8rem/1.3 inherit; font-family: inherit; cursor: pointer; }
+    .lang button[aria-pressed="true"] { background: var(--purple); color: var(--rail); }
+    #app { min-height: calc(100vh - 57px); }
+    @media (max-width: 720px) { .nav nav { display: none; } }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="nav">
+      <a class="brand" href="../"><img src="../assets/pulso-icon.svg" alt="" width="26" height="26" />pulso-api</a>
+      <nav aria-label="Main">
+        <a href="../" data-nav="site">Site</a>
+        <a href="./" class="on" data-nav="ref">API reference</a>
+        <a href="../openapi.json">openapi.json</a>
+      </nav>
+      <div class="nav-end">
+        <div class="lang" role="group" aria-label="Language">
+          <button type="button" data-lang="en" aria-pressed="true" aria-label="English">EN</button>
+          <button type="button" data-lang="pt" aria-pressed="false" aria-label="Português">PT</button>
+        </div>
+        <a class="gh" href="https://github.com/fksegundo/pulso-api">GitHub</a>
+      </div>
+    </div>
+  </header>
+  <div id="app"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0"></script>
+  <script>
+    const SPEC = { en: '../openapi.json', pt: '../openapi.pt-BR.json' };
+    const NAV = {
+      en: { site: 'Site', ref: 'API reference' },
+      pt: { site: 'Início', ref: 'Referência da API' },
+    };
+    let lang = 'en';
+    try {
+      const q = new URLSearchParams(location.search).get('lang');
+      const saved = localStorage.getItem('pulso-lang');
+      lang = (q === 'en' || q === 'pt') ? q
+        : (saved === 'en' || saved === 'pt') ? saved
+        : navigator.language.toLowerCase().startsWith('pt') ? 'pt' : 'en';
+    } catch {}
+
+    function render() {
+      document.documentElement.lang = lang === 'pt' ? 'pt-BR' : 'en';
+      document.title = lang === 'pt' ? 'pulso-api — referência da API' : 'pulso-api — API reference';
+      document.querySelectorAll('[data-lang]').forEach(b => b.setAttribute('aria-pressed', b.dataset.lang === lang));
+      document.querySelector('[data-nav="site"]').textContent = NAV[lang].site;
+      document.querySelector('[data-nav="ref"]').textContent = NAV[lang].ref;
+      document.getElementById('app').innerHTML = '';
+      Scalar.createApiReference('#app', {
+        url: SPEC[lang],
+        theme: 'purple',
+        layout: 'modern',
+        darkMode: true,
+        hideDownloadButton: false,
+        showDeveloperTools: 'never',
+        customCss: `
+          :root {
+            --scalar-font: "Onest", system-ui, sans-serif;
+          }
+        `,
+      });
+    }
+
+    document.querySelectorAll('[data-lang]').forEach(b => b.addEventListener('click', () => {
+      lang = b.dataset.lang;
+      try { localStorage.setItem('pulso-lang', lang); } catch {}
+      render();
+    }));
+    render();
+  </script>
+</body>
+</html>

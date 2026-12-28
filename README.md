@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.pt-BR.md">Português (BR)</a> · <a href="https://fksegundo.github.io/pulso-api/">API Docs</a> · <a href="https://github.com/fksegundo/pulso/releases/latest">Pulso Desktop</a>
+  <strong>English</strong> · <a href="README.pt-BR.md">Português (BR)</a> · <a href="https://fksegundo.github.io/pulso-api/">Website</a> · <a href="https://fksegundo.github.io/pulso-api/api/">API Reference</a> · <a href="https://github.com/fksegundo/pulso/releases/latest">Pulso Desktop</a>
 </p>
 
 ---
@@ -101,7 +101,7 @@ curl -X POST localhost:8080/instances/store-1/messages/text \
 - [Instance lifecycle](docs/instances.md)
 - [Webhooks & signatures](docs/webhooks.md)
 - [Deployment (Docker, compose, CI)](docs/deployment.md)
-- [Interactive API reference](https://fksegundo.github.io/pulso-api/)
+- [Website](https://fksegundo.github.io/pulso-api/) · [Interactive API reference](https://fksegundo.github.io/pulso-api/api/)
 
 ## Docker
 

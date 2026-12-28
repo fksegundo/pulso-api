@@ -5,3 +5,7 @@
 session.lock
 jwt.key
 .cargo/config.toml
+
+# gerados pelo CI de pages
+docs/openapi.json
+docs/openapi.pt-BR.json

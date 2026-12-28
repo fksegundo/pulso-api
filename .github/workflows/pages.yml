@@ -23,6 +23,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Exporta openapi.json
         run: cargo run --release -- --dump-openapi > docs/openapi.json
+      - name: Gera openapi.pt-BR.json
+        run: python3 docs/i18n/translate_openapi.py docs/openapi.json docs/openapi.pt-BR.json
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs

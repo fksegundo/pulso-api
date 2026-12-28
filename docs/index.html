@@ -1,32 +1,202 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pulso-api — documentação</title>
-<style>
-  body { margin:0; font:15px/1.6 system-ui,sans-serif; background:#0f1115; color:#e6e9f0; }
-  .wrap { max-width:860px; margin:0 auto; padding:40px 20px; }
-  h1 { font-size:28px; } h2 { font-size:18px; color:#8b93a5; }
-  a { color:#3b82f6; }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; margin:24px 0; }
-  .card { background:#181c24; border:1px solid #2a3040; border-radius:10px; padding:16px; }
-  .card h3 { margin:0 0 6px; font-size:15px; }
-  .card p { margin:0; color:#8b93a5; font-size:13px; }
-  #scalar { margin-top:32px; }
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>pulso-api: multi-account WhatsApp HTTP API</title>
+  <meta name="description" content="pulso-api is an unofficial, open-source multi-account WhatsApp HTTP API written in Rust with Axum. OAuth2, scoped API keys, webhooks, SSE and OpenAPI 3.1." />
+  <meta name="theme-color" content="#1e1f29" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="pulso-api: multi-account WhatsApp HTTP API" />
+  <meta property="og:description" content="Unofficial and open source, written in Rust with Axum. OAuth2, scoped API keys, webhooks, SSE and OpenAPI 3.1." />
+  <meta property="og:url" content="https://fksegundo.github.io/pulso-api/" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="canonical" href="https://fksegundo.github.io/pulso-api/" />
+  <link rel="icon" type="image/svg+xml" href="assets/pulso-icon.svg" />
+  <link rel="preload" href="assets/onest-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-<div class="wrap">
-  <h1>pulso-api</h1>
-  <h2>API HTTP multi-conta para WhatsApp (Rust + Axum)</h2>
-  <div class="cards">
-    <div class="card"><h3><a href="./openapi.json">openapi.json</a></h3><p>Schema OpenAPI 3.1 gerado por <code>--dump-openapi</code>.</p></div>
-    <div class="card"><h3><a href="https://github.com/fksegundo/pulso-api">Repositório</a></h3><p>Código-fonte, README e guias de auth/instâncias/webhooks/deploy.</p></div>
-  </div>
-  <div id="scalar"></div>
-</div>
-<script id="api-reference" data-url="./openapi.json"></script>
-<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  <a class="skip" href="#main" data-pt="Ir para o conteúdo">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap nav">
+      <a class="brand" href="#main"><img src="assets/pulso-icon.svg" alt="" width="30" height="30" />pulso-api</a>
+      <nav aria-label="Main" data-pt-label="Principal">
+        <a href="#features" data-pt="Recursos">Features</a>
+        <a href="#inside" data-pt="Por dentro">Inside</a>
+        <a href="#panel" data-pt="Painel">Admin panel</a>
+        <a href="#install" data-pt="Instalar">Install</a>
+        <a href="api/" data-pt="Referência">API reference</a>
+      </nav>
+      <div class="nav-end">
+        <div class="lang" role="group" aria-label="Language" data-pt-label="Idioma">
+          <button type="button" data-lang="en" aria-pressed="true" aria-label="English">EN</button>
+          <button type="button" data-lang="pt" aria-pressed="false" aria-label="Português">PT</button>
+        </div>
+        <a class="gh" href="https://github.com/fksegundo/pulso-api">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <svg class="pulse" viewBox="0 0 1600 200" preserveAspectRatio="xMinYMid slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="wave" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1600" y2="0">
+            <stop offset="0" stop-color="#bd93f9" />
+            <stop offset=".45" stop-color="#8be9fd" />
+            <stop offset="1" stop-color="#50fa7b" />
+          </linearGradient>
+        </defs>
+        <path pathLength="1" d="M0 110H190L212 62L240 166L268 40L294 134L312 110H1600" />
+      </svg>
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <h1 data-pt="WhatsApp multi-conta, via HTTP.">Multi-account WhatsApp, over HTTP.</h1>
+          <p class="lead" data-pt="Uma API REST open-source em Rust + Axum, no estilo Evolution API, construída sobre o protocolo nativo do pulso. OAuth2, API keys com escopo, webhooks assinados, SSE e OpenAPI 3.1.">An open-source REST API in Rust + Axum, Evolution API style, built on pulso's native protocol implementation. OAuth2, scoped API keys, signed webhooks, SSE and OpenAPI 3.1.</p>
+          <div class="actions">
+            <a class="btn primary" href="api/" data-pt="Explorar a API">Explore the API</a>
+            <a class="btn" href="https://github.com/fksegundo/pulso-api" data-pt="Ver o código">View the source</a>
+          </div>
+          <p class="fine" data-pt="Projeto não oficial, sem vínculo com a Meta. Licença MIT.">Unofficial project, not affiliated with Meta. MIT licensed.</p>
+        </div>
+
+        <div class="term" role="img" aria-label="Terminal illustrating the pulso-api flow: getting a token, creating an instance and sending a message with curl." data-pt-label="Terminal ilustrando o fluxo do pulso-api: obter token, criar instância e enviar mensagem com curl.">
+          <div aria-hidden="true">
+            <div class="titlebar">
+              <img src="assets/pulso-icon.svg" alt="" width="16" height="16" /><b>pulso-api</b>
+              <svg class="winctl" width="76" height="12" viewBox="0 0 76 12"><path d="M2 6h8M34 2h8v8h-8zM66 2l8 8M74 2l-8 8" /></svg>
+            </div>
+            <div class="term-body"><span class="cm" data-pt="# 1. token admin (OAuth2 client_credentials)"># 1. admin token (OAuth2 client_credentials)</span>
+<span class="p">$</span> <span class="c">TOKEN=$(curl -s localhost:8080/oauth/token \</span>
+<span class="c">    -d grant_type=client_credentials \</span>
+<span class="c">    -d client_id=admin -d client_secret=… \</span>
+<span class="c">  | jq -r .access_token)</span>
+
+<span class="cm" data-pt="# 2. criar instância e parear pelo QR"># 2. create instance and pair via QR</span>
+<span class="p">$</span> <span class="c">curl -X POST localhost:8080/instances \</span>
+<span class="c">    -H "Authorization: Bearer $TOKEN" \</span>
+<span class="c">    -d '{"id":"store-1","auto_connect":true}'</span>
+{<span class="k">"id"</span>:<span class="s">"store-1"</span>,<span class="k">"state"</span>:<span class="s">"qr"</span>,<span class="k">"paired"</span>:false,…}
+
+<span class="cm" data-pt="# 3. enviar mensagem"># 3. send message</span>
+<span class="p">$</span> <span class="c">curl -X POST localhost:8080/instances/store-1/messages/text \</span>
+<span class="c">    -H "Authorization: Bearer $TOKEN" \</span>
+<span class="c">    -d '{"to":"5511999999999","text":"hello"}'</span>
+{<span class="k">"id"</span>:<span class="s">"3EB0A8F1C2D4E5F60718"</span>} <span class="ok">✓</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap features" id="features">
+      <div class="section-head">
+        <h2 data-pt="Tudo que uma integração precisa, sem abrir mão da criptografia.">Everything an integration needs, without giving up encryption.</h2>
+        <p data-pt="Cada conta roda isolada, com seu próprio banco travado. O tráfego ponta a ponta é o mesmo do WhatsApp Web — a API só organiza o acesso.">Each account runs isolated, with its own locked database. End-to-end traffic is the same as WhatsApp Web — the API only organizes access.</p>
+      </div>
+      <dl>
+        <div><dt data-pt="Multi-conta isolada">Isolated multi-account</dt><dd data-pt="Cada instância vive em instances/&lt;id&gt;/ com session.db próprio travado por flock — dois processos nunca compartilham a mesma conta.">Each instance lives in instances/&lt;id&gt;/ with its own flock-locked session.db — two processes can never share one account.</dd></div>
+        <div><dt data-pt="OAuth2 e API keys">OAuth2 &amp; API keys</dt><dd data-pt="JWT de vida curta com revogação em tempo real, ou chaves pk_… com escopos granulares, lista de instâncias permitidas e expiração opcional.">Short-lived JWTs with real-time revocation, or pk_… keys with granular scopes, instance allowlists and optional expiry.</dd></div>
+        <div><dt data-pt="Mensagens completas">Full messaging</dt><dd data-pt="Texto, respostas, imagem, vídeo, áudio, figurinhas, documentos, reações, edição e apagar para todos.">Text, replies, image, video, audio, stickers, documents, reactions, edit and delete-for-everyone.</dd></div>
+        <div><dt data-pt="Eventos em tempo real">Real-time events</dt><dd data-pt="SSE por instância com filtros, ou webhooks assinados em HMAC-SHA256 com retentativa exponencial.">Per-instance SSE with filters, or HMAC-SHA256 signed webhooks with exponential backoff retries.</dd></div>
+        <div><dt data-pt="OpenAPI 3.1">OpenAPI 3.1</dt><dd data-pt="Spec detalhada e viewer interativo em /docs no próprio binário. Exporte com --dump-openapi para o seu CI.">Detailed spec and interactive viewer at /docs in the binary itself. Export with --dump-openapi in your CI.</dd></div>
+        <div><dt data-pt="Histórico e busca">History &amp; search</dt><dd data-pt="Histórico paginado, busca full-text FTS5 e backfill sob demanda — peça ao telefone mensagens mais antigas de uma conversa.">Paginated history, FTS5 full-text search and on-demand backfill — ask the phone for older messages of a chat.</dd></div>
+        <div><dt data-pt="Painel admin opcional">Optional admin panel</dt><dd data-pt="SPA leve embutida no binário: QR de pareamento ao vivo, status em tempo real, gestão de acessos e auditoria. Sem Node, sem container extra.">Lightweight SPA embedded in the binary: live pairing QR, real-time status, access management and audit. No Node, no extra container.</dd></div>
+      </dl>
+    </section>
+
+    <section class="inside" id="inside">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 data-pt="O caminho de uma requisição">The path of a request</h2>
+          <p data-pt="A API é uma camada fina e auditável sobre a implementação nativa do protocolo no pulso — um crate por responsabilidade, criptografia ponta a ponta o tempo todo.">The API is a thin, auditable layer over pulso's native protocol implementation — one crate per responsibility, end-to-end encryption all the way.</p>
+        </div>
+        <ol class="path">
+          <li><code class="sample">POST …/messages/text</code><h3>axum</h3><p data-pt="A rota recebe o JSON validado.">The route receives the validated JSON.</p></li>
+          <li><code class="sample">require(scope)</code><h3 data-pt="auth">auth</h3><p data-pt="Escopo e instância são checados contra o banco em tempo real.">Scope and instance are checked against the database in real time.</p></li>
+          <li><code class="sample">manager.get(id)</code><h3>instance</h3><p data-pt="O handle isolado da conta é resolvido — store próprio, flock exclusivo.">The account's isolated handle is resolved — own store, exclusive flock.</p></li>
+          <li><code class="sample">send_text()</code><h3>rz-client</h3><p data-pt="O Double Ratchet cifra para cada aparelho do destinatário.">Double Ratchet encrypts for each of the recipient's devices.</p></li>
+          <li><code class="sample">e1 7c 04 b8 2d…</code><h3 data-pt="whatsapp">whatsapp</h3><p data-pt="O canal Noise leva o pacote ao servidor; a entrega vira evento SSE/webhook.">The Noise channel carries it to the server; delivery comes back as SSE/webhook events.</p></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="wrap panel" id="panel">
+      <div>
+        <h2 data-pt="Um painel quando você quer clicar, uma API quando você quer automatizar">A panel when you want to click, an API when you want to automate</h2>
+        <p data-pt="Ative com PULSO_ADMIN_UI=true e abra /ui: pareamento com QR ao vivo via SSE, status das instâncias em tempo real, criação de clientes OAuth e API keys com o segredo exibido uma única vez, teste de webhooks e trilha de auditoria.">Enable with PULSO_ADMIN_UI=true and open /ui: live QR pairing over SSE, real-time instance status, OAuth client and API key creation with the secret shown exactly once, webhook testing and the audit trail.</p>
+        <p data-pt="É uma SPA leve embutida no próprio binário — nada de Node ou container separado em produção.">It is a lightweight SPA embedded in the binary itself — no Node or separate container in production.</p>
+      </div>
+      <figure>
+        <img src="assets/admin-qr.png" width="1280" height="1100" loading="lazy" alt="pulso-api admin panel showing two instances, one of them in pairing state with a live WhatsApp QR code." data-pt-alt="Painel admin do pulso-api mostrando duas instâncias, uma em pareamento com QR code real do WhatsApp." />
+        <figcaption data-pt="Painel admin com QR de pareamento ao vivo.">Admin panel with live pairing QR code.</figcaption>
+      </figure>
+    </section>
+
+    <section class="wrap install" id="install">
+      <div class="section-head">
+        <h2 data-pt="Rodar">Run it</h2>
+        <p id="release-note" data-pt="Binário Linux x86_64 no GitHub Releases, imagem no ghcr.io, ou compile do código com Rust.">Linux x86_64 binary on GitHub Releases, image on ghcr.io, or build from source with Rust.</p>
+      </div>
+      <div class="methods">
+        <article>
+          <h3 data-pt="Binário">Binary</h3>
+          <p data-pt="Baixe o executável único do GitHub Releases e suba com as variáveis de ambiente.">Grab the single executable from GitHub Releases and run it with environment variables.</p>
+          <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>chmod +x pulso-api
+PULSO_ADMIN_UI=true ./pulso-api
+# primeiro boot imprime o client_id/secret admin</code></pre></div>
+          <a class="btn primary" id="download" href="https://github.com/fksegundo/pulso-api/releases" data-pt="Abrir GitHub Releases">Open GitHub Releases</a>
+        </article>
+        <article>
+          <h3>Docker</h3>
+          <p data-pt="Imagem multi-stage publicada no ghcr.io a cada release; volume em /data.">Multi-stage image published to ghcr.io on every release; volume at /data.</p>
+          <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>docker run -d -p 8080:8080 \
+  -v pulso-data:/data \
+  -e PULSO_ADMIN_UI=true \
+  ghcr.io/fksegundo/pulso-api:latest</code></pre></div>
+          <p class="fine" data-pt="Há um docker-compose.yml pronto no repositório.">A ready-made docker-compose.yml ships in the repository.</p>
+        </article>
+        <article>
+          <h3 data-pt="Compilar do código">Build from source</h3>
+          <p data-pt="Requer Rust estável e protobuf-compiler (o rz-proto compila protos no build).">Requires stable Rust and protobuf-compiler (rz-proto compiles protos at build time).</p>
+          <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>git clone https://github.com/fksegundo/pulso-api.git
+cd pulso-api
+cargo build --release
+./target/release/pulso-api</code></pre></div>
+          <p class="fine" data-pt="Os crates core vêm da tag core-v0.2.1 do github.com/fksegundo/pulso.">Core crates come from tag core-v0.2.1 of github.com/fksegundo/pulso.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="wrap before">
+      <div>
+        <h2 data-pt="Antes de conectar uma conta">Before you link an account</h2>
+        <p data-pt="O pulso-api não é um produto do WhatsApp nem da Meta. Contas que usam clientes não oficiais podem ser banidas. Se isso for um problema para você, teste com um número secundário.">pulso-api is not a WhatsApp or Meta product. Accounts that use unofficial clients can be banned. If that would be a problem for you, try it with a secondary number.</p>
+      </div>
+      <div>
+        <h2 data-pt="O que ainda não faz">What it doesn't do yet</h2>
+        <ul>
+          <li data-pt="Gestão avançada de grupos (convites, admins, descrição)">Advanced group management (invites, admins, description)</li>
+          <li data-pt="Envio de Status (stories) e enquetes">Status (stories) posting and polls</li>
+          <li data-pt="Catálogo, pagamentos e recursos de conta comercial">Catalog, payments and business account features</li>
+        </ul>
+        <p data-pt="O protocolo no pulso evolui — a API herda os recursos conforme eles chegam.">The pulso protocol keeps evolving — the API inherits features as they land.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span class="brand"><img src="assets/pulso-icon.svg" alt="" width="24" height="24" />pulso-api</span>
+      <div>
+        <a href="api/" data-pt="Referência da API">API reference</a>
+        <a href="https://github.com/fksegundo/pulso-api" data-pt="Código">Source</a>
+        <a href="https://github.com/fksegundo/pulso-api/issues" data-pt="Relatar um problema">Report an issue</a>
+        <a href="https://github.com/fksegundo/pulso-api/blob/main/LICENSE" data-pt="Licença MIT">MIT License</a>
+      </div>
+    </div>
+  </footer>
+  <script src="site.js"></script>
 </body>
 </html>
