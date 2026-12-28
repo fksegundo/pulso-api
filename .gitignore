@@ -1,0 +1,7 @@
+/target
+/data
+*.db
+*.db-*
+*.lock
+jwt.key
+.cargo/config.toml

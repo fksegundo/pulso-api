@@ -1,0 +1,435 @@
+//! Testes de API: auth, instâncias, webhooks, openapi e painel.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use http_body_util::BodyExt;
+use pulso_api::auth::routes::bootstrap_admin;
+use pulso_api::{build_router, config::Config, db::Db, AppState};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+fn test_state(admin_ui: bool) -> (AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("instances")).expect("mkdir");
+    let config = Config {
+        bind: "127.0.0.1:0".into(),
+        data_dir: dir.path().to_path_buf(),
+        jwt_secret: b"segredo-de-teste-com-32-bytes-minimo".to_vec(),
+        token_ttl_secs: 900,
+        admin_ui,
+        bootstrap_client_id: None,
+        bootstrap_client_secret: None,
+    };
+    let db = Db::open(&dir.path().join("auth.db")).expect("auth.db");
+    bootstrap_admin(&db, Some("admin"), Some("s3cr3t")).expect("bootstrap");
+    (AppState::new(config, db), dir)
+}
+
+fn req(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> axum::http::Request<axum::body::Body> {
+    let mut b = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    b.body(axum::body::Body::from(
+        body.map(|v| v.to_string()).unwrap_or_default(),
+    ))
+    .expect("request")
+}
+
+async fn call(app: &axum::Router, request: axum::http::Request<axum::body::Body>) -> (u16, Value) {
+    let resp = app.clone().oneshot(request).await.expect("response");
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let j = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, j)
+}
+
+async fn token_for(state: &AppState, app: &axum::Router, id: &str, secret: &str) -> String {
+    let (st, j) = call(
+        app,
+        req(
+            "POST",
+            "/oauth/token",
+            Some(json!({"grant_type": "client_credentials", "client_id": id, "client_secret": secret})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "token: {j}");
+    let _ = state;
+    j["access_token"].as_str().expect("token").to_string()
+}
+
+#[tokio::test]
+async fn oauth_emite_e_rejeita() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state);
+    // segredo certo emite JWT
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/oauth/token",
+            Some(json!({
+                "grant_type": "client_credentials", "client_id": "admin", "client_secret": "s3cr3t"
+            })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(j["token_type"], "Bearer");
+    assert_eq!(j["expires_in"], 900);
+    // segredo errado
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/oauth/token",
+            Some(json!({
+                "grant_type": "client_credentials", "client_id": "admin", "client_secret": "errado"
+            })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 401);
+    // grant_type errado
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/oauth/token",
+            Some(json!({
+                "grant_type": "password", "client_id": "admin", "client_secret": "s3cr3t"
+            })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn revogacao_de_jwt_imediata() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    // cria segundo cliente e obtém token dele
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/clients",
+            Some(json!({
+                "name": "bot", "scopes": ["instances:read"], "instances": ["*"]
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    let cid = j["id"].as_str().unwrap().to_string();
+    let csec = j["secret"].as_str().unwrap().to_string();
+    let tok2 = token_for(&state, &app, &cid, &csec).await;
+    assert_eq!(
+        call(&app, req("GET", "/instances", None, Some(&tok2)))
+            .await
+            .0,
+        200
+    );
+    // revoga: o JWT ainda válido para de valer na hora
+    let (st, _) = call(
+        &app,
+        req(
+            "DELETE",
+            &format!("/admin/clients/{cid}"),
+            None,
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        call(&app, req("GET", "/instances", None, Some(&tok2)))
+            .await
+            .0,
+        401
+    );
+}
+
+#[tokio::test]
+async fn api_key_escopos_e_expiracao() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+
+    // cria uma instância alvo e uma restrita
+    for id in ["alvo1", "outra2"] {
+        let (st, j) = call(
+            &app,
+            req(
+                "POST",
+                "/instances",
+                Some(json!({"id": id, "auto_connect": false})),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{j}");
+    }
+    // key com escopo messages:read restrita a alvo1
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/api-keys",
+            Some(json!({
+                "name": "leitor", "scopes": ["messages:read"], "instances": ["alvo1"]
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    let key = j["key"].as_str().unwrap().to_string();
+
+    // header X-API-Key funciona
+    let r = axum::http::Request::builder()
+        .method("GET")
+        .uri("/instances/alvo1/chats")
+        .header("x-api-key", &key)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(call(&app, r).await.0, 200);
+
+    // escopo negado: messages:send não cobre instances:write
+    let (st, _) = call(
+        &app,
+        req("POST", "/instances/alvo1/disconnect", None, Some(&key)),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // instância fora do allowed_instances
+    let (st, _) = call(
+        &app,
+        req("GET", "/instances/outra2/chats", None, Some(&key)),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // expirada: cria key já vencida direto no banco
+    let (_, expired_key) = state
+        .db
+        .create_api_key("vencida", &["messages:read".into()], &["*".into()], Some(1))
+        .expect("key");
+    let (st, _) = call(
+        &app,
+        req("GET", "/instances/alvo1/chats", None, Some(&expired_key)),
+    )
+    .await;
+    assert_eq!(st, 401);
+}
+
+#[tokio::test]
+async fn instancias_crud_e_isolamento() {
+    let (state, dir) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+
+    // id inválido (path traversal e chars)
+    for bad in ["../x", "A", "com espaço", "x"] {
+        let (st, _) = call(
+            &app,
+            req(
+                "POST",
+                "/instances",
+                Some(json!({"id": bad, "auto_connect": false})),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(st, 400, "id {bad:?} devia falhar");
+    }
+
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "loja-1", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["state"], "disconnected");
+    assert!(
+        dir.path().join("instances/loja-1/session.db").exists(),
+        "session.db isolado não foi criado"
+    );
+
+    // duplicado -> 409
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "loja-1", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 409);
+
+    // lista + detalhe
+    assert_eq!(
+        call(&app, req("GET", "/instances", None, Some(&admin)))
+            .await
+            .0,
+        200
+    );
+    let (st, j) = call(&app, req("GET", "/instances/loja-1", None, Some(&admin))).await;
+    assert_eq!(st, 200);
+    assert_eq!(j["paired"], false);
+
+    // qr fora de pareamento -> 409
+    let (st, _) = call(&app, req("GET", "/instances/loja-1/qr", None, Some(&admin))).await;
+    assert_eq!(st, 409);
+
+    // patch de webhook
+    let (st, _) = call(
+        &app,
+        req(
+            "PATCH",
+            "/instances/loja-1",
+            Some(json!({"auto_connect": false, "events": ["message"]})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // delete
+    let (st, _) = call(&app, req("DELETE", "/instances/loja-1", None, Some(&admin))).await;
+    assert_eq!(st, 200);
+    assert!(!dir.path().join("instances/loja-1").exists());
+}
+
+#[tokio::test]
+async fn webhook_assinatura_hmac() {
+    // verificação pura da assinatura
+    let body = b"{\"event\":\"test\"}".as_slice();
+    let sig = pulso_api::webhook::sign("segredo", 1234, body);
+    assert_eq!(sig.len(), 64);
+    assert_eq!(sig, pulso_api::webhook::sign("segredo", 1234, body));
+    assert_ne!(sig, pulso_api::webhook::sign("outro", 1234, body));
+
+    // entrega ponta-a-ponta contra um receptor local
+    let got = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let got2 = Arc::clone(&got);
+    let recv = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |h: axum::http::HeaderMap, body: String| {
+            let got = Arc::clone(&got2);
+            async move {
+                let sig = h
+                    .get("x-pulso-signature-256")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let ts = h
+                    .get("x-pulso-timestamp")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                got.lock()
+                    .expect("lock")
+                    .push((format!("{sig}|{ts}"), body));
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move { axum::serve(listener, recv).await.ok() });
+
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({
+                "id": "wh1", "auto_connect": false,
+                "webhook_url": format!("http://127.0.0.1:{port}/hook"),
+                "webhook_secret": "segredo"
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, j) = call(
+        &app,
+        req("POST", "/instances/wh1/webhook/test", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(j["delivered"], true, "{j}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let got = got.lock().expect("lock");
+    let (hdrs, body) = got.first().expect("webhook recebido");
+    let (sig, ts) = hdrs.split_once('|').expect("headers");
+    let expected = pulso_api::webhook::sign("segredo", ts.parse().expect("ts"), body.as_bytes());
+    assert_eq!(sig, format!("sha256={expected}"));
+}
+
+#[tokio::test]
+async fn openapi_e_painel() {
+    let (state, _d) = test_state(true);
+    let app = build_router(state);
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/openapi.json", None, None))
+        .await
+        .expect("resp");
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let doc: Value = serde_json::from_slice(&bytes).expect("json válido");
+    assert!(doc["openapi"].as_str().expect("versão").starts_with("3.1"));
+    assert!(doc["paths"]["/oauth/token"].is_object());
+    assert!(doc["paths"]["/instances/{id}/events"].is_object());
+    // painel ligado
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/ui", None, None))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+
+    let (state2, _d2) = test_state(false);
+    let app2 = build_router(state2);
+    let resp = app2
+        .clone()
+        .oneshot(req("GET", "/ui", None, None))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 404);
+
+    // dump do documento sem subir o servidor
+    let doc: Value = serde_json::from_str(&pulso_api::openapi::doc_string()).expect("dump");
+    assert!(doc["paths"]["/admin/audit"].is_object());
+}

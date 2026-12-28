@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pulso-api — admin</title>
+<style>
+  :root { --bg:#0f1115; --panel:#181c24; --border:#2a3040; --fg:#e6e9f0; --dim:#8b93a5; --acc:#3b82f6; --ok:#22c55e; --warn:#eab308; --err:#ef4444; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; border-bottom:1px solid var(--border); }
+  header h1 { font-size:16px; margin:0; }
+  nav { display:flex; gap:8px; }
+  nav button { background:none; border:1px solid var(--border); color:var(--dim); padding:6px 14px; border-radius:6px; cursor:pointer; }
+  nav button.on { color:var(--fg); border-color:var(--acc); }
+  main { max-width:960px; margin:24px auto; padding:0 16px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
+  input, select { background:#0d1017; border:1px solid var(--border); color:var(--fg); padding:8px 10px; border-radius:6px; width:100%; margin:4px 0; }
+  button.act { background:var(--acc); border:none; color:#fff; padding:8px 16px; border-radius:6px; cursor:pointer; }
+  button.sm { background:none; border:1px solid var(--border); color:var(--fg); padding:4px 10px; border-radius:5px; cursor:pointer; font-size:12px; }
+  button.danger { color:var(--err); border-color:var(--err); }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); font-size:13px; }
+  th { color:var(--dim); font-weight:500; }
+  .pill { padding:2px 10px; border-radius:99px; font-size:12px; }
+  .pill.connected { background:#14532d; color:#86efac; }
+  .pill.qr { background:#713f12; color:#fde047; }
+  .pill.disconnected, .pill.logged_out, .pill.connecting { background:#3b1113; color:#fca5a5; }
+  .secret { font-family:monospace; background:#0d1017; padding:10px; border-radius:6px; word-break:break-all; border:1px solid var(--warn); }
+  .qr { background:#fff; padding:12px; display:inline-block; border-radius:8px; }
+  .qr svg { width:220px; height:220px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .muted { color:var(--dim); font-size:12px; }
+  h2 { font-size:15px; margin:0 0 12px; }
+  #login { max-width:380px; margin:12vh auto; }
+  .err { color:var(--err); font-size:13px; }
+  textarea { width:100%; background:#0d1017; border:1px solid var(--border); color:var(--fg); border-radius:6px; padding:8px; font-family:monospace; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+</style>
+</head>
+<body>
+<div id="login" class="card" hidden>
+  <h2>Login — pulso-api</h2>
+  <input id="l_id" placeholder="client_id">
+  <input id="l_secret" type="password" placeholder="client_secret">
+  <button class="act" onclick="login()" style="width:100%;margin-top:8px">Entrar</button>
+  <p class="err" id="l_err"></p>
+</div>
+<div id="app" hidden>
+<header>
+  <h1>pulso-api</h1>
+  <nav>
+    <button id="t_inst" class="on" onclick="tab('inst')">Instâncias</button>
+    <button id="t_acc" onclick="tab('acc')">Acessos</button>
+    <button id="t_audit" onclick="tab('audit')">Auditoria</button>
+  </nav>
+  <span style="flex:1"></span>
+  <button class="sm" onclick="logout()">sair</button>
+</header>
+<main>
+<section id="p_inst">
+  <div class="card">
+    <h2>Nova instância</h2>
+    <div class="row">
+      <input id="ni_id" placeholder="id (opcional, [a-z0-9_-])" style="flex:1">
+      <input id="ni_wh" placeholder="webhook url (opcional)" style="flex:2">
+      <button class="act" onclick="createInstance()">Criar</button>
+    </div>
+    <label class="muted"><input type="checkbox" id="ni_auto" checked style="width:auto"> conectar automaticamente</label>
+  </div>
+  <div id="inst_list"></div>
+</section>
+<section id="p_acc" hidden>
+  <div class="grid">
+    <div class="card">
+      <h2>Novo cliente OAuth</h2>
+      <input id="nc_name" placeholder="nome">
+      <input id="nc_scopes" placeholder="escopos CSV (vazio = nenhum) ex: admin">
+      <input id="nc_inst" placeholder="instâncias CSV (vazio = *)">
+      <button class="act" onclick="createClient()">Criar cliente</button>
+      <div id="nc_out"></div>
+    </div>
+    <div class="card">
+      <h2>Nova API key</h2>
+      <input id="nk_name" placeholder="nome">
+      <input id="nk_scopes" placeholder="escopos CSV ex: messages:send,messages:read">
+      <input id="nk_inst" placeholder="instâncias CSV (vazio = *)">
+      <button class="act" onclick="createKey()">Criar key</button>
+      <div id="nk_out"></div>
+    </div>
+  </div>
+  <div class="card"><h2>Clientes OAuth</h2><table id="clients"><thead><tr><th>id</th><th>nome</th><th>escopos</th><th>instâncias</th><th></th></tr></thead><tbody></tbody></table></div>
+  <div class="card"><h2>API keys</h2><table id="keys"><thead><tr><th>id</th><th>nome</th><th>escopos</th><th>instâncias</th><th>expira</th><th></th></tr></thead><tbody></tbody></table></div>
+</section>
+<section id="p_audit" hidden>
+  <div class="card"><h2>Auditoria</h2><table id="audit"><thead><tr><th>quando</th><th>ator</th><th>ação</th><th>alvo</th></tr></thead><tbody></tbody></table></div>
+</section>
+</main>
+</div>
+<script>
+let token = null;
+let evtSources = {};
+
+async function api(path, opts={}) {
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers);
+  if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+  const r = await fetch(path, opts);
+  if (r.status === 401) { showLogin(); throw new Error('não autorizado'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
+  return j;
+}
+function showLogin() {
+  document.getElementById('login').hidden = false;
+  document.getElementById('app').hidden = true;
+  Object.values(evtSources).forEach(s => s.close()); evtSources = {};
+}
+async function login() {
+  const r = await fetch('/oauth/token', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({grant_type:'client_credentials',
+      client_id: document.getElementById('l_id').value,
+      client_secret: document.getElementById('l_secret').value})});
+  const j = await r.json();
+  if (!r.ok) { document.getElementById('l_err').textContent = j.error?.message || 'falhou'; return; }
+  token = j.access_token;
+  document.getElementById('login').hidden = true;
+  document.getElementById('app').hidden = false;
+  refreshInstances(); refreshAccess();
+}
+function logout() { token = null; showLogin(); }
+function tab(t) {
+  for (const s of ['inst','acc','audit']) {
+    document.getElementById('p_'+s).hidden = s !== t;
+    document.getElementById('t_'+s).classList.toggle('on', s === t);
+  }
+  if (t === 'audit') refreshAudit();
+}
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function createInstance() {
+  const body = { auto_connect: document.getElementById('ni_auto').checked };
+  const id = document.getElementById('ni_id').value.trim();
+  const wh = document.getElementById('ni_wh').value.trim();
+  if (id) body.id = id;
+  if (wh) body.webhook_url = wh;
+  await api('/instances', {method:'POST', body: JSON.stringify(body)});
+  refreshInstances();
+}
+async function instAct(id, act) {
+  await api(`/instances/${id}/${act}`, {method:'POST'});
+  setTimeout(refreshInstances, 600);
+}
+async function delInstance(id) {
+  if (!confirm(`Remover instância ${id} e todos os dados?`)) return;
+  await api(`/instances/${id}`, {method:'DELETE'});
+  refreshInstances();
+}
+async function saveWebhook(id) {
+  const url = document.getElementById('wh_'+id).value.trim() || null;
+  const secret = document.getElementById('ws_'+id).value.trim() || null;
+  const body = {webhook_url: url};
+  if (secret) body.webhook_secret = secret;
+  await api(`/instances/${id}`, {method:'PATCH', body: JSON.stringify(body)});
+  refreshInstances();
+}
+async function testWebhook(id) {
+  const r = await api(`/instances/${id}/webhook/test`, {method:'POST'});
+  alert(r.delivered ? `entregue (HTTP ${r.status})` : `falhou: ${r.error || r.status}`);
+}
+async function sendTest(id) {
+  const to = prompt('Destino (número ou JID):');
+  if (!to) return;
+  const text = prompt('Texto:') || 'teste pulso-api';
+  const r = await api(`/instances/${id}/messages/text`, {method:'POST', body: JSON.stringify({to, text})});
+  alert('enviado: ' + r.id);
+}
+async function showQr(id) {
+  try {
+    const j = await api(`/instances/${id}/qr`);
+    document.getElementById('qr_'+id).innerHTML = j.svg || '';
+  } catch(e) { document.getElementById('qr_'+id).innerHTML = '<span class="muted">'+esc(e.message)+'</span>'; }
+}
+function liveCard(i) {
+  if (evtSources[i.id]) evtSources[i.id].close();
+  const es = new EventSource(`/instances/${i.id}/events`);
+  evtSources[i.id] = es;
+  for (const ev of ['qr','connected','disconnected','logged_out','pair_success']) {
+    es.addEventListener(ev, () => setTimeout(refreshInstances, 300));
+  }
+  es.addEventListener('qr', () => setTimeout(() => showQr(i.id), 300));
+}
+async function refreshInstances() {
+  if (!token) return;
+  const list = await api('/instances');
+  const el = document.getElementById('inst_list');
+  el.innerHTML = list.map(i => `
+    <div class="card">
+      <div class="row">
+        <b>${esc(i.id)}</b>
+        <span class="pill ${i.state}">${i.state}</span>
+        <span class="muted">${esc(i.me?.jid || 'não pareado')}</span>
+        <span style="flex:1"></span>
+        <button class="sm" onclick="instAct('${i.id}','connect')">conectar</button>
+        <button class="sm" onclick="instAct('${i.id}','disconnect')">desconectar</button>
+        <button class="sm" onclick="showQr('${i.id}')">QR</button>
+        <button class="sm" onclick="sendTest('${i.id}')">enviar teste</button>
+        <button class="sm danger" onclick="delInstance('${i.id}')">remover</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <div id="qr_${i.id}"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="wh_${i.id}" placeholder="webhook url" value="${esc(i.webhook_url || '')}" style="flex:2">
+        <input id="ws_${i.id}" placeholder="webhook secret (opcional)" style="flex:1">
+        <button class="sm" onclick="saveWebhook('${i.id}')">salvar webhook</button>
+        <button class="sm" onclick="testWebhook('${i.id}')">testar</button>
+      </div>
+    </div>`).join('') || '<p class="muted">nenhuma instância</p>';
+  list.forEach(liveCard);
+}
+const csv = v => v.split(',').map(s=>s.trim()).filter(Boolean);
+function secretBox(label, val) {
+  return `<p class="muted">${label} (mostrado uma única vez):</p><div class="secret">${esc(val)}</div>`;
+}
+async function createClient() {
+  const j = await api('/admin/clients', {method:'POST', body: JSON.stringify({
+    name: document.getElementById('nc_name').value || 'cliente',
+    scopes: csv(document.getElementById('nc_scopes').value),
+    instances: csv(document.getElementById('nc_inst').value),
+  })});
+  document.getElementById('nc_out').innerHTML = secretBox('client_id / client_secret', j.id + '  /  ' + j.secret);
+  refreshAccess();
+}
+async function createKey() {
+  const j = await api('/admin/api-keys', {method:'POST', body: JSON.stringify({
+    name: document.getElementById('nk_name').value || 'key',
+    scopes: csv(document.getElementById('nk_scopes').value),
+    instances: csv(document.getElementById('nk_inst').value),
+  })});
+  document.getElementById('nk_out').innerHTML = secretBox('API key', j.key);
+  refreshAccess();
+}
+async function revoke(kind, id) {
+  if (!confirm('Revogar ' + id + '?')) return;
+  await api(`/admin/${kind}/${id}`, {method:'DELETE'});
+  refreshAccess();
+}
+async function refreshAccess() {
+  if (!token) return;
+  const [clients, keys] = await Promise.all([api('/admin/clients'), api('/admin/api-keys')]);
+  document.querySelector('#clients tbody').innerHTML = clients.map(c =>
+    `<tr><td>${esc(c.id)}</td><td>${esc(c.name)}</td><td>${esc(c.scopes.join(', '))}</td><td>${esc(c.instances.join(', '))}</td>
+     <td><button class="sm danger" onclick="revoke('clients','${c.id}')" ${c.revoked?'disabled':''}>revogar</button></td></tr>`).join('');
+  document.querySelector('#keys tbody').innerHTML = keys.map(k =>
+    `<tr><td>${esc(k.id)}</td><td>${esc(k.name)}</td><td>${esc(k.scopes.join(', '))}</td><td>${esc(k.instances.join(', '))}</td>
+     <td>${k.expires_at ? new Date(k.expires_at*1000).toLocaleString() : '—'}</td>
+     <td><button class="sm danger" onclick="revoke('api-keys','${k.id}')" ${k.revoked?'disabled':''}>revogar</button></td></tr>`).join('');
+}
+async function refreshAudit() {
+  const rows = await api('/admin/audit?limit=100');
+  document.querySelector('#audit tbody').innerHTML = rows.map(r =>
+    `<tr><td>${new Date(r.ts*1000).toLocaleString()}</td><td>${esc(r.actor)}</td><td>${esc(r.action)}</td><td>${esc(r.target||'')}</td></tr>`).join('');
+}
+showLogin();
+</script>
+</body>
+</html>

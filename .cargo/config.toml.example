@@ -1,0 +1,7 @@
+# Desenvolvimento local conjunto com o checkout do core (pulso/Rustzap).
+# Copie para .cargo/config.toml — o arquivo real é gitignored.
+# Com o patch, mudanças locais nos crates rz-* valem na hora, sem retag.
+[patch."https://github.com/fksegundo/pulso"]
+rz-client = { path = "../Rustzap/crates/rz-client" }
+rz-store = { path = "../Rustzap/crates/rz-store" }
+rz-control = { path = "../Rustzap/crates/rz-control" }

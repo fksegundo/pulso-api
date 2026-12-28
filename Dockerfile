@@ -1,0 +1,19 @@
+# build
+FROM rust:1.95-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* ./
+COPY src ./src
+COPY ui ./ui
+RUN cargo build --release --locked 2>/dev/null || cargo build --release
+
+# runtime
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m pulso
+COPY --from=build /src/target/release/pulso-api /usr/local/bin/pulso-api
+USER pulso
+ENV PULSO_DATA_DIR=/data PULSO_BIND=0.0.0.0:8080
+VOLUME /data
+EXPOSE 8080
+ENTRYPOINT ["pulso-api"]

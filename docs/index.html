@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pulso-api — documentação</title>
+<style>
+  body { margin:0; font:15px/1.6 system-ui,sans-serif; background:#0f1115; color:#e6e9f0; }
+  .wrap { max-width:860px; margin:0 auto; padding:40px 20px; }
+  h1 { font-size:28px; } h2 { font-size:18px; color:#8b93a5; }
+  a { color:#3b82f6; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; margin:24px 0; }
+  .card { background:#181c24; border:1px solid #2a3040; border-radius:10px; padding:16px; }
+  .card h3 { margin:0 0 6px; font-size:15px; }
+  .card p { margin:0; color:#8b93a5; font-size:13px; }
+  #scalar { margin-top:32px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>pulso-api</h1>
+  <h2>API HTTP multi-conta para WhatsApp (Rust + Axum)</h2>
+  <div class="cards">
+    <div class="card"><h3><a href="./openapi.json">openapi.json</a></h3><p>Schema OpenAPI 3.1 gerado por <code>--dump-openapi</code>.</p></div>
+    <div class="card"><h3><a href="https://github.com/fksegundo/pulso-api">Repositório</a></h3><p>Código-fonte, README e guias de auth/instâncias/webhooks/deploy.</p></div>
+  </div>
+  <div id="scalar"></div>
+</div>
+<script id="api-reference" data-url="./openapi.json"></script>
+<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+</body>
+</html>
