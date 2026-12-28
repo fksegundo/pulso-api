@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Instala protoc (build do rz-proto)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Exporta openapi.json
         run: cargo run --release -- --dump-openapi > docs/openapi.json
       - uses: actions/upload-pages-artifact@v3
