@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Multi-account WhatsApp HTTP API built with Rust & Axum.</strong><br/>
-  Evolution API style. OAuth2 + scoped API keys. Webhooks, SSE and OpenAPI 3.1.
+  OAuth2 + scoped API keys. Webhooks, SSE and OpenAPI 3.1.
 </p>
 
 <p align="center">

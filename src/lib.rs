@@ -1,4 +1,4 @@
-//! pulso-api — API HTTP multi-conta para WhatsApp (estilo Evolution API).
+//! pulso-api — API HTTP multi-conta para WhatsApp.
 
 pub mod auth;
 pub mod config;

@@ -13,7 +13,7 @@ Uso: python3 docs/i18n/translate_openapi.py docs/openapi.json docs/openapi.pt-BR
 import json
 import sys
 
-INFO_PT = """API HTTP multi-conta para WhatsApp construída sobre o [pulso](https://github.com/fksegundo/pulso), no estilo Evolution API.
+INFO_PT = """API HTTP multi-conta para WhatsApp construída sobre o [pulso](https://github.com/fksegundo/pulso).
 
 ## Autenticação
 Dois tipos de credencial compartilham o mesmo motor de autorização:

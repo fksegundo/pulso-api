@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>API HTTP multi-conta para WhatsApp em Rust & Axum.</strong><br/>
-  Estilo Evolution API. OAuth2 + API keys com escopo. Webhooks, SSE e OpenAPI 3.1.
+  OAuth2 + API keys com escopo. Webhooks, SSE e OpenAPI 3.1.
 </p>
 
 <p align="center">

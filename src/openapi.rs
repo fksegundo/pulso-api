@@ -11,7 +11,7 @@ use crate::{auth::routes as a, routes::*};
     info(
         title = "pulso-api",
         version = "0.1.0",
-        description = "Multi-account WhatsApp HTTP API built on [pulso](https://github.com/fksegundo/pulso), in the style of Evolution API.\n\
+        description = "Multi-account WhatsApp HTTP API built on [pulso](https://github.com/fksegundo/pulso).\n\
 \n\
 ## Authentication\n\
 Two credential types share the same authorization engine:\n\
