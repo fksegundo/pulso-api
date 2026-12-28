@@ -2,6 +2,6 @@
 /data
 *.db
 *.db-*
-*.lock
+session.lock
 jwt.key
 .cargo/config.toml
