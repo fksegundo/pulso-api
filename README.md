@@ -61,5 +61,9 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 cargo run -- --dump-openapi > docs/openapi.json    # exporta o schema
 ```
 
+> Com o patch ativo, o Cargo reescreve o `Cargo.lock` para as fontes
+> locais — o lockfile commitado é o gerado **sem** patch (fonte git).
+> Não commite o churn local dele.
+
 Cada instância vive em `$PULSO_DATA_DIR/instances/<id>/` com `session.db`
 travado via `flock` — nunca rode dois processos no mesmo banco.
