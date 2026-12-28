@@ -261,7 +261,7 @@ pub async fn remove(
     summary = "Get pairing QR code",
     description = "Returns the current pairing code both as the raw string (`qr` — compose it into any QR renderer) and as a ready-made SVG. Codes rotate roughly every 20s while pairing; `age_secs` tells how old this one is. Poll this endpoint or subscribe to `qr` events over SSE.\n\
 \n\
-Fails with 409 unless the instance is in the `qr` state. **Scope:** `instances:read`.",
+Fails with 409 unless the instance is in the `qr` state. **Scope:** `instances:write` — whoever holds the QR controls the pairing, so it is treated as a write operation.",
     params(("id" = String, Path, description = "Instance id")),
     responses(
         (status = 200, description = "Current QR (expires in ~20s)"),
@@ -274,7 +274,7 @@ pub async fn qr(
     auth: Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    auth.require("instances:read")?;
+    auth.require("instances:write")?;
     let handle = state.instance(&auth, &id)?;
     let qr = handle.qr.read().unwrap_or_else(|e| e.into_inner()).clone();
     let Some((code, at)) = qr else {

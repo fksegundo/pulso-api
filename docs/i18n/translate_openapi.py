@@ -100,7 +100,7 @@ OPS_PT = {
     },
     ("/instances/{id}/qr", "get"): {
         "summary": "Obter QR de pareamento",
-        "description": "Retorna o código de pareamento atual tanto como string crua (`qr` — componha em qualquer renderizador de QR) quanto como SVG pronto. Os códigos rotacionam a cada ~20s durante o pareamento; `age_secs` diz a idade deste. Faça polling neste endpoint ou assine eventos `qr` via SSE.\n\nFalha com 409 a menos que a instância esteja no estado `qr`. **Escopo:** `instances:read`.",
+        "description": "Retorna o código de pareamento atual tanto como string crua (`qr` — componha em qualquer renderizador de QR) quanto como SVG pronto. Os códigos rotacionam a cada ~20s durante o pareamento; `age_secs` diz a idade deste. Faça polling neste endpoint ou assine eventos `qr` via SSE.\n\nFalha com 409 a menos que a instância esteja no estado `qr`. **Escopo:** `instances:write` — quem tem o QR controla o pareamento, então ele é tratado como operação de escrita.",
     },
     ("/instances/{id}/connect", "post"): {
         "summary": "Conectar instância",
@@ -244,6 +244,7 @@ STR_PT = {
     "Token issued": "Token emitido",
     "Invalid payload or wrong `grant_type`": "Payload inválido ou `grant_type` errado",
     "Invalid or revoked credentials": "Credenciais inválidas ou revogadas",
+    "Too many failed attempts for this client_id — retry after 5 minutes": "Tentativas demais para este client_id — tente de novo em 5 minutos",
     "Client created; secret shown exactly once": "Cliente criado; segredo exibido uma única vez",
     "Unknown scope or mismatched fixed credentials": "Escopo desconhecido ou credenciais fixas incompletas",
     "Missing `admin` scope": "Escopo `admin` ausente",

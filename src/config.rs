@@ -26,6 +26,13 @@ impl Config {
             Some(s) => s.into_bytes(),
             None => load_or_create_key(&data_dir.join("jwt.key"))?,
         };
+        let bootstrap_client_id = env("PULSO_ADMIN_CLIENT_ID");
+        let bootstrap_client_secret = env("PULSO_ADMIN_CLIENT_SECRET");
+        if bootstrap_client_id.is_some() != bootstrap_client_secret.is_some() {
+            anyhow::bail!(
+                "PULSO_ADMIN_CLIENT_ID e PULSO_ADMIN_CLIENT_SECRET vêm juntos — defina ambos ou nenhum"
+            );
+        }
         Ok(Self {
             bind: env("PULSO_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
             data_dir,
@@ -34,8 +41,8 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(900),
             admin_ui: env("PULSO_ADMIN_UI").is_some_and(|v| v == "true" || v == "1"),
-            bootstrap_client_id: env("PULSO_ADMIN_CLIENT_ID"),
-            bootstrap_client_secret: env("PULSO_ADMIN_CLIENT_SECRET"),
+            bootstrap_client_id,
+            bootstrap_client_secret,
         })
     }
 }

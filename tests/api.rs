@@ -433,3 +433,213 @@ async fn openapi_e_painel() {
     let doc: Value = serde_json::from_str(&pulso_api::openapi::doc_string()).expect("dump");
     assert!(doc["paths"]["/admin/audit"].is_object());
 }
+
+#[tokio::test]
+async fn token_throttle_e_auditoria_de_falhas() {
+    let (state, dir) = test_state(false);
+    let _ = &dir;
+    let app = build_router(state.clone());
+    // token admin válido antes de bloquear — para ler a auditoria depois
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+
+    // falhas com segredo errado: 401 até o limite, depois 429 mesmo com o certo
+    for i in 1..=10 {
+        let (st, _) = call(
+            &app,
+            req(
+                "POST",
+                "/oauth/token",
+                Some(json!({"grant_type":"client_credentials","client_id":"admin","client_secret":"errado"})),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(st, 401, "tentativa {i} devia ser 401");
+    }
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/oauth/token",
+            Some(json!({"grant_type":"client_credentials","client_id":"admin","client_secret":"s3cr3t"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 429, "bloqueado mesmo com segredo certo");
+
+    // auditoria registra as falhas (sem o segredo) e o throttle
+    let (st, j) = call(
+        &app,
+        req("GET", "/admin/audit?limit=100", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rows = j.as_array().expect("audit array");
+    let failed = rows
+        .iter()
+        .filter(|r| r["action"] == "oauth.token.failed")
+        .count();
+    assert_eq!(failed, 10, "10 falhas auditadas: {rows:?}");
+    assert!(
+        rows.iter().any(|r| r["action"] == "oauth.token.throttled"),
+        "bloqueio auditado"
+    );
+    assert!(
+        !rows.iter().any(|r| r.to_string().contains("errado")),
+        "segredo nunca aparece na auditoria"
+    );
+
+    // client_id desconhecido também é estrangulado (não vaza existência)
+    for _ in 0..10 {
+        call(
+            &app,
+            req(
+                "POST",
+                "/oauth/token",
+                Some(json!({"grant_type":"client_credentials","client_id":"cl_inexistente","client_secret":"x"})),
+                None,
+            ),
+        )
+        .await;
+    }
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/oauth/token",
+            Some(json!({"grant_type":"client_credentials","client_id":"cl_inexistente","client_secret":"x"})),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, 429);
+}
+
+#[tokio::test]
+async fn clientes_fixos_validacao_e_conflito() {
+    let (state, dir) = test_state(false);
+    let _ = &dir;
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+
+    // id fixo inválido -> 400
+    for bad in ["com espaço", "com/barra", "x"] {
+        let (st, _) = call(
+            &app,
+            req(
+                "POST",
+                "/admin/clients",
+                Some(json!({"name":"t","client_id":bad,"client_secret":"1234567890123456"})),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(st, 400, "id fixo {bad:?} devia ser rejeitado");
+    }
+
+    // par incompleto -> 400
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/clients",
+            Some(json!({"name":"t","client_id":"sozinho"})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // criado ok; duplicado -> 409
+    let body = json!({"name":"erp","client_id":"erp-1","client_secret":"1234567890123456","scopes":["instances:read"]});
+    let (st, _) = call(
+        &app,
+        req("POST", "/admin/clients", Some(body.clone()), Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = call(
+        &app,
+        req("POST", "/admin/clients", Some(body), Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 409, "client_id duplicado devia ser 409");
+
+    // bootstrap com par incompleto falha na hora
+    let db2 = Db::open_memory().expect("memdb");
+    let r = bootstrap_admin(&db2, Some("solo-id"), None);
+    assert!(r.is_err(), "par incompleto tem que falhar");
+    let r = bootstrap_admin(&db2, Some("id com espaço"), Some("1234567890123456"));
+    assert!(r.is_err(), "id inválido tem que falhar");
+}
+
+#[tokio::test]
+async fn qr_exige_escopo_write() {
+    let (state, dir) = test_state(false);
+    let _ = &dir;
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id":"loja-qr","auto_connect":false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // key somente leitura -> 403 no QR
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/api-keys",
+            Some(json!({"name":"dash","scopes":["instances:read"]})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let ro_key = j["key"].as_str().expect("key").to_string();
+    let (st, _) = call(
+        &app,
+        req("GET", "/instances/loja-qr/qr", None, Some(&ro_key)),
+    )
+    .await;
+    assert_eq!(st, 403, "read-only não pode ver QR");
+
+    // admin -> 409 (não está pareando), provando que passou no escopo
+    let (st, _) = call(
+        &app,
+        req("GET", "/instances/loja-qr/qr", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 409);
+}
+
+#[tokio::test]
+async fn headers_de_seguranca_presentes() {
+    let (state, dir) = test_state(false);
+    let _ = &dir;
+    let app = build_router(state.clone());
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/healthz", None, None))
+        .await
+        .expect("response");
+    for (h, v) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        assert_eq!(
+            resp.headers().get(h).and_then(|x| x.to_str().ok()),
+            Some(v),
+            "header {h}"
+        );
+    }
+}

@@ -15,6 +15,55 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 pub const SCOPE_ADMIN: &str = "admin";
+
+/// Janela de throttling de falhas no endpoint de token: depois de
+/// `MAX_FAILS` falhas seguidas para o mesmo `client_id`, novas tentativas
+/// levam 429 até a janela expirar. Em memória — reiniciar o processo zera.
+pub const MAX_FAILS: u32 = 10;
+pub const FAIL_WINDOW_SECS: u64 = 300;
+
+#[derive(Default)]
+pub struct TokenThrottle(
+    std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+);
+
+impl TokenThrottle {
+    /// Instante em que o bloqueio expira, se o id estiver bloqueado agora.
+    pub fn blocked(&self, client_id: &str) -> bool {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(client_id) {
+            Some((fails, since)) => {
+                *fails >= MAX_FAILS && since.elapsed().as_secs() < FAIL_WINDOW_SECS
+            }
+            None => false,
+        }
+    }
+
+    pub fn record_failure(&self, client_id: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(client_id.to_string())
+            .or_insert((0, std::time::Instant::now()));
+        if entry.1.elapsed().as_secs() >= FAIL_WINDOW_SECS {
+            *entry = (0, std::time::Instant::now());
+        }
+        entry.0 = entry.0.saturating_add(1);
+    }
+
+    pub fn record_success(&self, client_id: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(client_id);
+    }
+}
+
+/// Formato aceito para client_id fixo (bootstrap por env ou criação explícita):
+/// precisa ser seguro em path de URL (`DELETE /admin/clients/{id}`) e em claims.
+pub fn valid_client_id(id: &str) -> bool {
+    (2..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
 pub const ALL_SCOPES: &[&str] = &[
     "admin",
     "instances:read",

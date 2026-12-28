@@ -75,6 +75,16 @@ fn sha256_hex(s: &str) -> String {
     hex(&Sha256::digest(s.as_bytes()))
 }
 
+/// Comparação em tempo constante — verificadores de credencial não vazam
+/// prefixo por timing.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn argon() -> Argon2<'static> {
     Argon2::default()
 }
@@ -180,11 +190,19 @@ impl Db {
             ),
         };
         let hash = hash_secret(&secret)?;
-        self.conn().execute(
+        let res = self.conn().execute(
             "INSERT INTO oauth_clients (id,name,secret_hash,scopes,instances,created_at) VALUES (?,?,?,?,?,?)",
             params![id, name, hash, to_json(scopes), to_json(instances), now()],
-        )?;
-        Ok((id, secret))
+        );
+        match res {
+            Ok(_) => Ok((id, secret)),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(ApiError::conflict("client_id já existe"))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn verify_client(&self, id: &str, secret: &str) -> ApiResult<Option<Grant>> {
@@ -301,7 +319,7 @@ impl Db {
         let Some((name, hash, scopes, instances, expires)) = row else {
             return Ok(None);
         };
-        if hash != sha256_hex(secret) || expires.is_some_and(|e| e <= now()) {
+        if !ct_eq(&hash, &sha256_hex(secret)) || expires.is_some_and(|e| e <= now()) {
             return Ok(None);
         }
         Ok(Some(Grant {

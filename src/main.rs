@@ -27,11 +27,16 @@ async fn main() -> Result<()> {
         config.bootstrap_client_id.as_deref(),
         config.bootstrap_client_secret.as_deref(),
     )? {
-        // segredo impresso uma única vez — não vai para o banco nem para logs
         println!("pulso-api: cliente admin inicial criado");
         println!("  client_id:     {id}");
-        println!("  client_secret: {secret}");
-        println!("  (guarde-o; ele não será exibido novamente)");
+        if secret.is_empty() {
+            // segredo veio de env — o operador já o conhece, não duplicar em logs
+            println!("  client_secret: (fornecido via PULSO_ADMIN_CLIENT_SECRET)");
+        } else {
+            // segredo aleatório impresso uma única vez — não vai para o banco
+            println!("  client_secret: {secret}");
+            println!("  (guarde-o; ele não será exibido novamente)");
+        }
     }
 
     let state = AppState::new(config.clone(), db);

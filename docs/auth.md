@@ -38,9 +38,9 @@ Authorization: Bearer pk_xxxx.yyyy
 
 | Escopo | Libera |
 |---|---|
-| `instances:read` | GET instâncias, QR |
-| `instances:write` | criar/remover, connect, disconnect, logout |
-| `messages:send` | envio de texto/mídia/reak/edit/revoke |
+| `instances:read` | GET instâncias |
+| `instances:write` | criar/remover, connect, disconnect, logout, **QR de pareamento** |
+| `messages:send` | envio de texto/mídia/react/edit/revoke |
 | `messages:read` | chats, histórico, busca, backfill, membros de grupo |
 | `groups:write` | criar grupo, mudar assunto |
 | `events:subscribe` | SSE e teste de webhook |
@@ -50,9 +50,21 @@ restrição. Falta de escopo → `403`; instância fora da lista → `403`.
 
 ## Bootstrap
 
-Na primeira subida (tabela vazia) um cliente `admin` é criado com
-`PULSO_ADMIN_CLIENT_ID`/`PULSO_ADMIN_CLIENT_SECRET`; sem elas, credenciais
-aleatórias são **impressas uma única vez** no stdout.
+Na primeira subida (tabela vazia) um cliente `admin` é criado. Com
+`PULSO_ADMIN_CLIENT_ID`+`PULSO_ADMIN_CLIENT_SECRET` (sempre o par — metade
+aborta a subida com erro) as credenciais são as suas e nada é impresso;
+sem elas, um par aleatório é **impresso uma única vez** no stdout.
+Ids fixos seguem `[a-zA-Z0-9._-]{2,64}`; segredos curtos (<16) geram aviso
+no log — prefira aleatórios.
+
+## Proteção do endpoint de token
+
+`/oauth/token` estrangula força bruta por `client_id`: 10 falhas seguidas
+em 5 minutos → `429` até a janela fechar (mesmo com o segredo certo).
+Falhas e bloqueios vão para `audit` (`oauth.token.failed` /
+`oauth.token.throttled`) — **nunca** o segredo. Em produção, some rate
+limit por IP no proxy reverso (segredos de clientes legítimos são longos
+e aleatórios; o risco real são segredos fixos fracos escolhidos a dedo).
 
 ## Admin
 

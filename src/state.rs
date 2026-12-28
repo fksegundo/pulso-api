@@ -18,6 +18,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: Arc<Db>,
     pub manager: Arc<InstanceManager>,
+    pub throttle: Arc<crate::auth::TokenThrottle>,
 }
 
 impl AppState {
@@ -27,6 +28,7 @@ impl AppState {
             config: Arc::new(config),
             db: Arc::new(db),
             manager: Arc::new(manager),
+            throttle: Arc::new(crate::auth::TokenThrottle::default()),
         }
     }
 
@@ -44,6 +46,29 @@ impl AppState {
             .ok_or_else(|| ApiError::not_found(format!("instância '{id}' não existe")))?;
         self.manager.ensure(&row)
     }
+}
+
+/// Headers de segurança em todas as respostas — a API não é para ser
+/// emoldurada nem sniffada, e o painel carrega tudo same-origin.
+async fn security_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        "x-frame-options",
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -110,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         // saúde
         .route("/healthz", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .with_state(state.clone());

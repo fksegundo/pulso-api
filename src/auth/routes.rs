@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use utoipa::ToSchema;
 
-use super::{Auth, ALL_SCOPES};
+use super::{valid_client_id, Auth, ALL_SCOPES};
 use crate::db::{now, GrantInfo};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -72,6 +72,7 @@ curl -s localhost:8080/oauth/token \\
         (status = 200, description = "Token issued", body = TokenResponse),
         (status = 400, description = "Invalid payload or wrong `grant_type`"),
         (status = 401, description = "Invalid or revoked credentials"),
+        (status = 429, description = "Too many failed attempts for this client_id — retry after 5 minutes"),
     ),
     tag = "auth"
 )]
@@ -82,10 +83,32 @@ pub async fn token(State(state): State<AppState>, req: Request) -> ApiResult<Jso
             "grant_type deve ser client_credentials",
         ));
     }
-    let grant = state
+    if state.throttle.blocked(&form.client_id) {
+        state
+            .db
+            .audit(&form.client_id, "oauth.token.throttled", None);
+        return Err(ApiError::too_many(format!(
+            "tentativas demais para este client_id — aguarde {}s",
+            super::FAIL_WINDOW_SECS
+        )));
+    }
+    let grant = match state
         .db
         .verify_client(&form.client_id, &form.client_secret)?
-        .ok_or_else(|| ApiError::unauthorized("client_id ou client_secret inválidos"))?;
+    {
+        Some(g) => {
+            state.throttle.record_success(&form.client_id);
+            g
+        }
+        None => {
+            // auditoria sem segredo — visibilidade de força bruta
+            state.throttle.record_failure(&form.client_id);
+            state.db.audit(&form.client_id, "oauth.token.failed", None);
+            return Err(ApiError::unauthorized(
+                "client_id ou client_secret inválidos",
+            ));
+        }
+    };
     let (access_token, expires_in) = super::issue_jwt(
         &state.config.jwt_secret,
         &grant,
@@ -161,9 +184,32 @@ pub fn bootstrap_admin(
     }
     let admin = vec![super::SCOPE_ADMIN.to_string()];
     let all = vec!["*".to_string()];
-    let fixed = id.zip(secret);
+    let fixed = match (id, secret) {
+        (Some(i), Some(s)) => {
+            if !valid_client_id(i) {
+                return Err(ApiError::bad_request(
+                    "PULSO_ADMIN_CLIENT_ID inválido: use [a-zA-Z0-9._-]{2,64}",
+                ));
+            }
+            if s.len() < 16 {
+                tracing::warn!(
+                    "PULSO_ADMIN_CLIENT_SECRET curto (<16 chars) — prefira um segredo aleatório longo"
+                );
+            }
+            Some((i, s))
+        }
+        (None, None) => None,
+        _ => return Err(ApiError::bad_request(
+            "PULSO_ADMIN_CLIENT_ID e PULSO_ADMIN_CLIENT_SECRET vêm juntos — defina ambos ou nenhum",
+        )),
+    };
+    let user_provided = fixed.is_some();
     let (cid, csecret) = db.create_client("bootstrap-admin", &admin, &all, fixed)?;
     db.audit("system", "admin.bootstrap", Some(&cid));
+    // segredo fornecido pelo usuário não vai para o stdout — ele já o conhece
+    if user_provided {
+        return Ok(Some((cid, String::new())));
+    }
     Ok(Some((cid, csecret)))
 }
 
@@ -187,7 +233,20 @@ pub async fn create_client(
     auth.require(super::SCOPE_ADMIN)?;
     validate_scopes(&body.scopes)?;
     let fixed = match (&body.client_id, &body.client_secret) {
-        (Some(i), Some(s)) => Some((i.as_str(), s.as_str())),
+        (Some(i), Some(s)) => {
+            if !valid_client_id(i) {
+                return Err(ApiError::bad_request(
+                    "client_id inválido: use [a-zA-Z0-9._-]{2,64}",
+                ));
+            }
+            if s.len() < 16 {
+                tracing::warn!(
+                    "cliente '{}': segredo fixo curto (<16 chars) — prefira gerar aleatório",
+                    i
+                );
+            }
+            Some((i.as_str(), s.as_str()))
+        }
         (None, None) => None,
         _ => {
             return Err(ApiError::bad_request(
