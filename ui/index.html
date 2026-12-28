@@ -77,6 +77,12 @@
   #login .btn { width:100%; margin-top:10px; }
   .err { color:var(--red); font-size:.85rem; margin-top:8px; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 10px; }
+  .chip { padding:5px 12px; border-radius:99px; border:1px solid var(--border); background:var(--rail); color:var(--fg-secondary); font:600 .78rem/1.4 inherit; font-family:var(--mono); cursor:pointer; user-select:none; transition:.13s; }
+  .chip:hover { border-color:var(--purple); color:var(--fg); }
+  .chip.on { background:var(--purple); border-color:var(--purple); color:var(--rail); }
+  .chips-label { color:var(--fg-muted); font-size:.78rem; font-weight:600; text-transform:uppercase; letter-spacing:.04em; margin-top:8px; }
+  .chips-hint { color:var(--fg-muted); font-size:.76rem; margin:-6px 0 8px; }
   @media (max-width: 760px) { .grid { grid-template-columns:1fr; } nav button { padding:7px 10px; } }
 </style>
 </head>
@@ -122,16 +128,24 @@
     <div class="card">
       <h2 data-i18n="new_client">New OAuth client</h2>
       <input id="nc_name" data-i18n-ph="name_ph" placeholder="name">
-      <input id="nc_scopes" data-i18n-ph="scopes_client_ph" placeholder="scopes CSV (empty = none) ex: admin">
-      <input id="nc_inst" data-i18n-ph="inst_ph" placeholder="instances CSV (empty = *)">
+      <div class="chips-label">scopes</div>
+      <div class="chips" id="nc_scopes"></div>
+      <div class="chips-hint" data-i18n="scopes_hint">empty = no scopes</div>
+      <div class="chips-label" data-i18n="col_instances">instances</div>
+      <div class="chips" id="nc_inst"></div>
+      <div class="chips-hint" data-i18n="inst_hint">empty = all instances (*)</div>
       <button class="btn primary" onclick="createClient()" data-i18n="create_client">Create client</button>
       <div id="nc_out"></div>
     </div>
     <div class="card">
       <h2 data-i18n="new_key">New API key</h2>
       <input id="nk_name" data-i18n-ph="name_ph" placeholder="name">
-      <input id="nk_scopes" data-i18n-ph="scopes_key_ph" placeholder="scopes CSV ex: messages:send,messages:read">
-      <input id="nk_inst" data-i18n-ph="inst_ph" placeholder="instances CSV (empty = *)">
+      <div class="chips-label">scopes</div>
+      <div class="chips" id="nk_scopes"></div>
+      <div class="chips-hint" data-i18n="scopes_hint">empty = no scopes</div>
+      <div class="chips-label" data-i18n="col_instances">instances</div>
+      <div class="chips" id="nk_inst"></div>
+      <div class="chips-hint" data-i18n="inst_hint">empty = all instances (*)</div>
       <button class="btn primary" onclick="createKey()" data-i18n="create_key">Create key</button>
       <div id="nk_out"></div>
     </div>
@@ -151,8 +165,8 @@ const STR = {
     audit: 'Audit', logout: 'sign out', new_instance: 'New instance', create: 'Create',
     auto_connect: 'connect automatically', ni_id_ph: 'id (optional, [a-z0-9_-])', ni_wh_ph: 'webhook url (optional)',
     new_client: 'New OAuth client', new_key: 'New API key', create_client: 'Create client', create_key: 'Create key',
-    name_ph: 'name', scopes_client_ph: 'scopes CSV (empty = none) ex: admin', scopes_key_ph: 'scopes CSV ex: messages:send,messages:read',
-    inst_ph: 'instances CSV (empty = *)', oauth_clients: 'OAuth clients',
+    name_ph: 'name', oauth_clients: 'OAuth clients',
+    scopes_hint: 'empty = no scopes', inst_hint: 'empty = all instances (*)', no_instances_yet: 'no instances yet',
     col_name: 'name', col_scopes: 'scopes', col_instances: 'instances', col_expires: 'expires',
     col_when: 'when', col_actor: 'actor', col_action: 'action', col_target: 'target',
     connect: 'connect', disconnect: 'disconnect', send_test: 'send test', remove: 'remove',
@@ -170,8 +184,8 @@ const STR = {
     audit: 'Auditoria', logout: 'sair', new_instance: 'Nova instância', create: 'Criar',
     auto_connect: 'conectar automaticamente', ni_id_ph: 'id (opcional, [a-z0-9_-])', ni_wh_ph: 'webhook url (opcional)',
     new_client: 'Novo cliente OAuth', new_key: 'Nova API key', create_client: 'Criar cliente', create_key: 'Criar key',
-    name_ph: 'nome', scopes_client_ph: 'escopos CSV (vazio = nenhum) ex: admin', scopes_key_ph: 'escopos CSV ex: messages:send,messages:read',
-    inst_ph: 'instâncias CSV (vazio = *)', oauth_clients: 'Clientes OAuth',
+    name_ph: 'nome', oauth_clients: 'Clientes OAuth',
+    scopes_hint: 'vazio = nenhum escopo', inst_hint: 'vazio = todas as instâncias (*)', no_instances_yet: 'nenhuma instância ainda',
     col_name: 'nome', col_scopes: 'escopos', col_instances: 'instâncias', col_expires: 'expira',
     col_when: 'quando', col_actor: 'ator', col_action: 'ação', col_target: 'alvo',
     connect: 'conectar', disconnect: 'desconectar', send_test: 'enviar teste', remove: 'remover',
@@ -307,6 +321,8 @@ function liveCard(i) {
 async function refreshInstances() {
   if (!token) return;
   const list = await api('/instances');
+  knownInstances = list.map(i => i.id).sort();
+  renderInstanceChips();
   const el = document.getElementById('inst_list');
   el.innerHTML = list.map(i => `
     <div class="card">
@@ -333,15 +349,44 @@ async function refreshInstances() {
     </div>`).join('') || `<p class="muted">${t('no_instances')}</p>`;
   list.forEach(liveCard);
 }
-const csv = v => v.split(',').map(s=>s.trim()).filter(Boolean);
+const SCOPES = ['admin','instances:read','instances:write','messages:send','messages:read','groups:write','events:subscribe'];
+let knownInstances = [];
+
+function renderChips(el, values) {
+  const prev = new Set([...el.querySelectorAll('.chip.on')].map(c => c.dataset.v));
+  el.innerHTML = values.length ? '' : `<span class="muted">${t('no_instances_yet')}</span>`;
+  for (const v of values) {
+    const c = document.createElement('span');
+    c.className = 'chip' + (prev.has(v) ? ' on' : '');
+    c.dataset.v = v;
+    c.textContent = v;
+    c.setAttribute('role', 'checkbox');
+    c.setAttribute('aria-checked', prev.has(v));
+    c.tabIndex = 0;
+    const toggle = () => { c.classList.toggle('on'); c.setAttribute('aria-checked', c.classList.contains('on')); };
+    c.onclick = toggle;
+    c.onkeydown = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } };
+    el.appendChild(c);
+  }
+}
+function renderScopeChips() {
+  for (const id of ['nc_scopes','nk_scopes']) renderChips(document.getElementById(id), SCOPES);
+}
+function renderInstanceChips() {
+  for (const id of ['nc_inst','nk_inst']) renderChips(document.getElementById(id), knownInstances);
+}
+function chipValues(id) {
+  return [...document.getElementById(id).querySelectorAll('.chip.on')].map(c => c.dataset.v);
+}
+renderScopeChips();
 function secretBox(label, val) {
   return `<p class="muted" style="margin-top:10px">${label} (${t('once')}):</p><div class="secret">${esc(val)}</div>`;
 }
 async function createClient() {
   const j = await api('/admin/clients', {method:'POST', body: JSON.stringify({
     name: document.getElementById('nc_name').value || 'client',
-    scopes: csv(document.getElementById('nc_scopes').value),
-    instances: csv(document.getElementById('nc_inst').value),
+    scopes: chipValues('nc_scopes'),
+    instances: chipValues('nc_inst'),
   })});
   document.getElementById('nc_out').innerHTML = secretBox(t('secret_label'), j.id + '  /  ' + j.secret);
   refreshAccess();
@@ -349,8 +394,8 @@ async function createClient() {
 async function createKey() {
   const j = await api('/admin/api-keys', {method:'POST', body: JSON.stringify({
     name: document.getElementById('nk_name').value || 'key',
-    scopes: csv(document.getElementById('nk_scopes').value),
-    instances: csv(document.getElementById('nk_inst').value),
+    scopes: chipValues('nk_scopes'),
+    instances: chipValues('nk_inst'),
   })});
   document.getElementById('nk_out').innerHTML = secretBox('API key', j.key);
   refreshAccess();
