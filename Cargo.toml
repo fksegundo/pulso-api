@@ -14,12 +14,10 @@ admin-ui = []
 [dependencies]
 # Core do Pulso, travado por tag. Para desenvolver junto com o checkout
 # local copie .cargo/config.toml.example para .cargo/config.toml.
-# NOTA: core-v0.2.1 (commit local no checkout do core) corrige o disconnect
-# que disparava o driver de reconexão — quando a tag for publicada,
-# atualize para tag = "core-v0.2.1" para builds de CI/Docker.
-rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.0" }
-rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.0" }
-rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.0" }
+# core-v0.2.1 inclui o fix do disconnect que disparava o driver de reconexão.
+rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.1" }
+rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.1" }
+rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.1" }
 
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }

@@ -37,11 +37,9 @@ pulso-api --dump-openapi > docs/openapi.json
 O workflow `pages.yml` faz exatamente isso e publica `docs/` no GitHub
 Pages — `docs/index.html` é um portal com viewer Scalar.
 
-## Pendência upstream
+## Tag do core
 
-`Cargo.toml` consome a tag `core-v0.2.0`. O fix de disconnect/reconnect
-(commit local no checkout do core, tag `core-v0.2.1`) é necessário para
-`POST /instances/{id}/disconnect` não reconectar sozinho — em desenvolvimento
-o `.cargo/config.toml` (patch para `../Rustzap`) já cobre. Para builds de
-CI/Docker, publique a tag `core-v0.2.1` no repo do core e troque o `tag`
-no `Cargo.toml`.
+`Cargo.toml` consome `core-v0.2.1`, que inclui o fix do disconnect —
+sem ele `POST /instances/{id}/disconnect` reconectava sozinho ~3s depois.
+Em desenvolvimento, `.cargo/config.toml` (patch para `../Rustzap`)
+substitui o fetch da tag pelo checkout local.
