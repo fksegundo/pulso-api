@@ -1,69 +1,130 @@
-# pulso-api
+<p align="center">
+  <img src="docs/assets/pulso-icon.svg" width="84" alt="Pulso logo" />
+</p>
 
-API HTTP multi-conta para WhatsApp, em Rust + Axum, no estilo Evolution API.
-Consome os crates core do [pulso](https://github.com/fksegundo/pulso)
-(`rz-client`, `rz-store`, `rz-control`) — cliente nativo do protocolo
-WhatsApp Web multidevice.
+<h1 align="center">Pulso API</h1>
 
-> Cliente não oficial: use **número secundário**. Contas podem ser banidas.
+<p align="center">
+  <strong>Multi-account WhatsApp HTTP API built with Rust & Axum.</strong><br/>
+  Evolution API style. OAuth2 + scoped API keys. Webhooks, SSE and OpenAPI 3.1.
+</p>
 
-## Subindo
+<p align="center">
+  <strong>English</strong> · <a href="README.pt-BR.md">Português (BR)</a> · <a href="https://fksegundo.github.io/pulso-api/">API Docs</a> · <a href="https://github.com/fksegundo/pulso/releases/latest">Pulso Desktop</a>
+</p>
+
+---
+
+> **Disclaimer:** pulso-api is an independent, unofficial open-source project implementing the WhatsApp Web multi-device protocol, built on top of [pulso](https://github.com/fksegundo/pulso) (`rz-client`, `rz-store`, `rz-control`). It is not affiliated with or endorsed by Meta or WhatsApp. Accounts can be banned — **use a secondary number**. Use at your own discretion.
+
+## Screenshots
+
+### Login
+<p align="center">
+  <img src="docs/assets/admin-login.png" width="760" alt="pulso-api admin login screen" />
+</p>
+
+### Instances
+<p align="center">
+  <img src="docs/assets/admin-instances.png" width="760" alt="pulso-api instance management" />
+</p>
+
+### Live Pairing QR Code
+<p align="center">
+  <img src="docs/assets/admin-qr.png" width="760" alt="pulso-api live QR pairing" />
+</p>
+
+### Access Management
+<p align="center">
+  <img src="docs/assets/admin-access.png" width="760" alt="pulso-api OAuth clients and API keys" />
+</p>
+
+## Features
+
+- **Multi-account**: each instance is fully isolated in `$PULSO_DATA_DIR/instances/<id>/` with its own `session.db` (exclusive `flock` — two processes can never share one account database).
+- **OAuth2 `client_credentials`**: JWT (HS256) with configurable TTL, granular scopes (`admin`, `instances:read/write`, `messages:send/read`, `groups:write`, `events:subscribe`), per-instance allowlists and real-time revocation.
+- **Scoped API keys**: `pk_<id>.<secret>` via `X-API-Key` or `Authorization: Bearer`, with optional expiration — same authorization engine as JWT.
+- **End-to-end encryption**: inherits pulso's sans-IO implementation of Noise, X3DH, Double Ratchet and Group Sender Keys. Keys and message contents never hit the logs.
+- **Messaging**: text, replies, media (base64 or URL: image, video, audio, document, sticker), reactions, edit, revoke-for-everyone.
+- **Chats & history**: chat list, paginated history, FTS5 search and on-demand backfill from the phone.
+- **Groups**: create, list members, change subject.
+- **Real-time events**: SSE per instance with `chat`/`events` filters, plus signed webhooks (HMAC-SHA256, exponential backoff retry).
+- **OpenAPI 3.1**: interactive Scalar UI at `/docs`, machine-readable `/openapi.json`, `--dump-openapi` CLI flag for CI.
+- **Optional admin panel**: lightweight embedded SPA at `/ui` (enabled only with `PULSO_ADMIN_UI=true`) — instances with live status and pairing QR, access management, webhook configuration, audit trail.
+- **Audit**: every admin mutation is recorded and queryable via `GET /admin/audit`.
+
+## Quickstart
 
 ```bash
 cargo run --release
-# primeiro boot imprime client_id/client_secret admin uma única vez
+# first boot prints the admin client_id/client_secret exactly once
 ```
 
-Variáveis: `PULSO_BIND` (default `0.0.0.0:8080`), `PULSO_DATA_DIR` (`./data`),
-`PULSO_JWT_SECRET` (senão gera `data/jwt.key`), `PULSO_TOKEN_TTL_SECS` (900),
-`PULSO_ADMIN_UI` (`true` monta `/ui`), `PULSO_ADMIN_CLIENT_ID`,
+Environment variables: `PULSO_BIND` (default `0.0.0.0:8080`), `PULSO_DATA_DIR` (`./data`),
+`PULSO_JWT_SECRET` (otherwise generates `data/jwt.key`), `PULSO_TOKEN_TTL_SECS` (900),
+`PULSO_ADMIN_UI` (`true` mounts `/ui`), `PULSO_ADMIN_CLIENT_ID`,
 `PULSO_ADMIN_CLIENT_SECRET`.
 
 ```bash
-# 1. token admin
+# 1. admin token
 TOKEN=$(curl -s localhost:8080/oauth/token -d grant_type=client_credentials \
   -d client_id=admin -d client_secret=<secret> | jq -r .access_token)
 
-# 2. criar instância (auto_connect dispara o pareamento)
+# 2. create an instance (auto_connect starts pairing)
 curl -X POST localhost:8080/instances -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d '{"id":"loja-1","auto_connect":true}'
+  -H 'Content-Type: application/json' -d '{"id":"store-1","auto_connect":true}'
 
-# 3. QR de pareamento
-curl -s localhost:8080/instances/loja-1/qr -H "Authorization: Bearer $TOKEN" | jq -r .svg
+# 3. pairing QR
+curl -s localhost:8080/instances/store-1/qr -H "Authorization: Bearer $TOKEN" | jq -r .svg
 
-# 4. enviar texto
-curl -X POST localhost:8080/instances/loja-1/messages/text \
+# 4. send text
+curl -X POST localhost:8080/instances/store-1/messages/text \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"to":"5511999999999","text":"olá"}'
+  -d '{"to":"5511999999999","text":"hello"}'
 ```
 
-## Mapa
+## Route map
 
-| Área | Rotas |
+| Area | Routes |
 |---|---|
 | Auth | `POST /oauth/token`; `GET /docs`, `GET /openapi.json`, `GET /ui` |
 | Admin | `/admin/clients`, `/admin/api-keys`, `GET /admin/audit` |
-| Instâncias | `POST/GET /instances`, `GET/PATCH/DELETE /instances/{id}`, `GET {id}/qr`, `POST {id}/connect|disconnect|logout` |
-| Mensagens | `POST /instances/{id}/messages/{text,media,react,edit,revoke}`, `GET .../messages/search` |
+| Instances | `POST/GET /instances`, `GET/PATCH/DELETE /instances/{id}`, `GET {id}/qr`, `POST {id}/connect\|disconnect\|logout` |
+| Messages | `POST /instances/{id}/messages/{text,media,react,edit,revoke}`, `GET .../messages/search` |
 | Chats | `GET /instances/{id}/chats`, `GET {id}/chats/{jid}/messages`, `POST {id}/chats/{jid}/backfill` |
-| Grupos | `POST /instances/{id}/groups`, `GET {id}/groups/{jid}/members`, `PATCH {id}/groups/{jid}/subject` |
-| Eventos | `GET /instances/{id}/events` (SSE), `POST {id}/webhook/test` |
+| Groups | `POST /instances/{id}/groups`, `GET {id}/groups/{jid}/members`, `PATCH {id}/groups/{jid}/subject` |
+| Events | `GET /instances/{id}/events` (SSE), `POST {id}/webhook/test` |
 
-Docs: [auth](docs/auth.md) · [instâncias](docs/instances.md) ·
-[webhooks](docs/webhooks.md) · [deploy](docs/deployment.md)
+## Documentation
 
-## Desenvolvimento
+- [Authentication & scopes](docs/auth.md)
+- [Instance lifecycle](docs/instances.md)
+- [Webhooks & signatures](docs/webhooks.md)
+- [Deployment (Docker, compose, CI)](docs/deployment.md)
+- [Interactive API reference](https://fksegundo.github.io/pulso-api/)
+
+## Docker
 
 ```bash
-cp .cargo/config.toml.example .cargo/config.toml   # patch p/ ../Rustzap
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-cargo run -- --dump-openapi > docs/openapi.json    # exporta o schema
+docker compose up -d   # multi-stage build, volume at /data
 ```
 
-> Com o patch ativo, o Cargo reescreve o `Cargo.lock` para as fontes
-> locais — o lockfile commitado é o gerado **sem** patch (fonte git).
-> Não commite o churn local dele.
+## Development
 
-Cada instância vive em `$PULSO_DATA_DIR/instances/<id>/` com `session.db`
-travado via `flock` — nunca rode dois processos no mesmo banco.
+```bash
+cp .cargo/config.toml.example .cargo/config.toml   # [patch] → ../Rustzap for joint local dev
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo run -- --dump-openapi > docs/openapi.json    # export the schema
+```
+
+> With the patch active, Cargo rewrites `Cargo.lock` to the local path
+> sources — the committed lockfile is the one generated **without** the
+> patch (git sources). Do not commit that local churn.
+
+Each instance lives in `$PULSO_DATA_DIR/instances/<id>/` with a `flock`-locked
+`session.db` — never run two processes on the same database.
+
+## License
+
+Released under the [MIT License](LICENSE).
