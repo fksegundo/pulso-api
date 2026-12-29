@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::routing::{delete, get, patch, post};
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, patch, post};
 use axum::Router;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
@@ -19,16 +20,23 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub manager: Arc<InstanceManager>,
     pub throttle: Arc<crate::auth::TokenThrottle>,
+    pub argon_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
     pub fn new(config: Config, db: Db) -> Self {
-        let manager = InstanceManager::new(config.data_dir.clone());
+        let db = Arc::new(db);
+        let manager = InstanceManager::new(
+            config.data_dir.clone(),
+            Arc::clone(&db),
+            config.allow_private_urls,
+        );
         Self {
             config: Arc::new(config),
-            db: Arc::new(db),
+            db,
             manager: Arc::new(manager),
             throttle: Arc::new(crate::auth::TokenThrottle::default()),
+            argon_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 
@@ -54,6 +62,7 @@ async fn security_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let is_ui = req.uri().path().starts_with("/ui");
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert(
@@ -68,7 +77,32 @@ async fn security_headers(
         "referrer-policy",
         axum::http::HeaderValue::from_static("no-referrer"),
     );
+    if is_ui {
+        h.insert(
+            "content-security-policy",
+            axum::http::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+            ),
+        );
+    }
     resp
+}
+
+fn build_cors(origins: &[String]) -> CorsLayer {
+    if origins.is_empty() || origins.iter().any(|o| o == "*") {
+        return CorsLayer::permissive();
+    }
+    let parsed: Vec<axum::http::HeaderValue> = origins
+        .iter()
+        .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
+        .collect();
+    if parsed.is_empty() {
+        return CorsLayer::permissive();
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(parsed))
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -81,12 +115,18 @@ pub fn build_router(state: AppState) -> Router {
             "/admin/clients",
             post(a::create_client).get(a::list_clients),
         )
-        .route("/admin/clients/{id}", delete(a::revoke_client))
+        .route(
+            "/admin/clients/{id}",
+            patch(a::update_client).delete(a::revoke_client),
+        )
         .route(
             "/admin/api-keys",
             post(a::create_api_key).get(a::list_api_keys),
         )
-        .route("/admin/api-keys/{id}", delete(a::revoke_api_key))
+        .route(
+            "/admin/api-keys/{id}",
+            patch(a::update_api_key).delete(a::revoke_api_key),
+        )
         .route("/admin/audit", get(a::audit))
         // instâncias
         .route("/instances", post(instances::create).get(instances::list))
@@ -102,17 +142,55 @@ pub fn build_router(state: AppState) -> Router {
         .route("/instances/{id}/logout", post(instances::logout))
         // mensagens
         .route("/instances/{id}/messages/text", post(messages::send_text))
-        .route("/instances/{id}/messages/media", post(messages::send_media))
+        .route(
+            "/instances/{id}/messages/media",
+            post(messages::send_media).layer(DefaultBodyLimit::max(90 * 1024 * 1024)),
+        )
         .route("/instances/{id}/messages/react", post(messages::react))
         .route("/instances/{id}/messages/edit", post(messages::edit))
         .route("/instances/{id}/messages/revoke", post(messages::revoke))
+        .route(
+            "/instances/{id}/messages/contact",
+            post(messages::send_contact),
+        )
+        .route(
+            "/instances/{id}/messages/gif",
+            post(messages::send_gif).layer(DefaultBodyLimit::max(90 * 1024 * 1024)),
+        )
+        .route(
+            "/instances/{id}/status/text",
+            post(messages::post_text_status),
+        )
+        .route(
+            "/instances/{id}/status/image",
+            post(messages::post_image_status).layer(DefaultBodyLimit::max(90 * 1024 * 1024)),
+        )
         .route("/instances/{id}/messages/search", get(chats::search))
+        .route(
+            "/instances/{id}/messages/{msg_id}/media",
+            get(chats::download_media),
+        )
         // chats
         .route("/instances/{id}/chats", get(chats::list))
         .route("/instances/{id}/chats/{jid}/messages", get(chats::messages))
         .route(
             "/instances/{id}/chats/{jid}/backfill",
             post(chats::backfill),
+        )
+        .route("/instances/{id}/chats/{jid}/read", post(chats::mark_read))
+        .route("/instances/{id}/chats/{jid}/typing", post(chats::typing))
+        // contatos
+        .route(
+            "/instances/{id}/contacts/check",
+            post(contacts::check_numbers),
+        )
+        .route(
+            "/instances/{id}/contacts/{jid}/avatar",
+            get(contacts::avatar),
+        )
+        .route(
+            "/instances/{id}/contacts/{jid}/presence",
+            post(contacts::subscribe_presence),
         )
         // grupos
         .route("/instances/{id}/groups", post(groups::create))
@@ -121,9 +199,34 @@ pub fn build_router(state: AppState) -> Router {
             "/instances/{id}/groups/{jid}/subject",
             patch(groups::subject),
         )
+        .route(
+            "/instances/{id}/groups/{jid}/participants",
+            post(groups::participants),
+        )
+        .route(
+            "/instances/{id}/groups/{jid}/invite",
+            get(groups::invite_code),
+        )
+        .route(
+            "/instances/{id}/groups/{jid}/invite/revoke",
+            post(groups::revoke_invite),
+        )
+        .route("/instances/{id}/groups/{jid}/leave", post(groups::leave))
+        .route(
+            "/instances/{id}/groups/{jid}/description",
+            patch(groups::description),
+        )
         // eventos
         .route("/instances/{id}/events", get(events::sse))
         .route("/instances/{id}/webhook/test", post(events::webhook_test))
+        .route(
+            "/instances/{id}/webhook/deliveries",
+            get(events::webhook_deliveries),
+        )
+        .route(
+            "/instances/{id}/webhook/deliveries/{delivery_id}/retry",
+            post(events::webhook_retry),
+        )
         // openapi + docs
         .route(
             "/openapi.json",
@@ -133,12 +236,10 @@ pub fn build_router(state: AppState) -> Router {
             "/docs",
             get(|| async { axum::response::Html(include_str!("../ui/docs.html")) }),
         )
-        // saúde
+        // saúde e observabilidade
         .route("/healthz", get(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(security_headers))
-        .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics));
 
     #[cfg(feature = "admin-ui")]
     let app = if state.config.admin_ui {
@@ -172,5 +273,45 @@ pub fn build_router(state: AppState) -> Router {
         app
     };
 
-    app
+    let cors = build_cors(&state.config.cors_origins);
+    app.layer(axum::middleware::from_fn(security_headers))
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn readyz(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    state.db.ping()?;
+    Ok(axum::Json(serde_json::json!({"ready": true})))
+}
+
+async fn metrics(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    auth: crate::auth::Auth,
+) -> ApiResult<([(axum::http::header::HeaderName, &'static str); 1], String)> {
+    auth.require("admin")?;
+    let (disc, conn_ing, qr, conn, out) = state.manager.state_counts();
+    let (wh_ok, wh_fail) = state.db.webhook_delivery_counts();
+    let body = format!(
+        "# HELP pulso_instances_state Active instances by state\n\
+# TYPE pulso_instances_state gauge\n\
+pulso_instances_state{{state=\"disconnected\"}} {disc}\n\
+pulso_instances_state{{state=\"connecting\"}} {conn_ing}\n\
+pulso_instances_state{{state=\"qr\"}} {qr}\n\
+pulso_instances_state{{state=\"connected\"}} {conn}\n\
+pulso_instances_state{{state=\"logged_out\"}} {out}\n\
+# HELP pulso_webhook_deliveries_total Persisted webhook delivery outcomes\n\
+# TYPE pulso_webhook_deliveries_total counter\n\
+pulso_webhook_deliveries_total{{outcome=\"delivered\"}} {wh_ok}\n\
+pulso_webhook_deliveries_total{{outcome=\"failed\"}} {wh_fail}\n"
+    );
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    ))
 }

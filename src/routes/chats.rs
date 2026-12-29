@@ -10,7 +10,12 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 fn store_err(e: rz_store::StoreError) -> ApiError {
-    ApiError::internal(format!("store: {e}"))
+    tracing::error!("erro de store: {e}");
+    let msg = e.to_string();
+    if msg.contains("fts5:") || msg.contains("MATCH") {
+        return ApiError::bad_request("consulta de busca inválida");
+    }
+    ApiError::internal("erro interno ao acessar armazenamento local")
 }
 
 #[utoipa::path(
@@ -141,4 +146,139 @@ pub async fn backfill(
     .await
     .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"requested": true})))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct MarkRead {
+    /// Message IDs to mark as read.
+    #[schema(example = json!(["3EB0A1B2C3"]))]
+    pub ids: Vec<String>,
+    /// Sender JID (required when marking messages in a group chat).
+    pub sender: Option<String>,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/chats/{jid}/read", request_body = MarkRead,
+    summary = "Mark messages as read",
+    description = "Sends read receipts (`type=read`) for the given message IDs in a chat. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID")),
+    responses((status = 200, description = "Read receipt sent")),
+    tag = "chats", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn mark_read(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, jid)): Path<(String, String)>,
+    Json(body): Json<MarkRead>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    if body.ids.is_empty() {
+        return Err(ApiError::bad_request("informe ao menos um msg_id"));
+    }
+    let handle = state.instance(&auth, &id)?;
+    let chat: rz_client::Jid = jid
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
+    let sender = body
+        .sender
+        .as_deref()
+        .map(|s| {
+            s.trim()
+                .parse::<rz_client::Jid>()
+                .map_err(|_| ApiError::bad_request(format!("sender inválido: {s}")))
+        })
+        .transpose()?;
+    rz_client::send_read_receipt(&handle.client, &chat, &body.ids, sender.as_ref())
+        .await
+        .map_err(|e| ApiError::upstream(e.to_string()))?;
+    let _ = handle.store.chat_set_unread(&jid, 0);
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct TypingState {
+    /// Chat state: `composing`, `paused` or `recording`.
+    #[schema(example = "composing")]
+    pub state: String,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/chats/{jid}/typing", request_body = TypingState,
+    summary = "Send typing or recording indicator",
+    description = "Sends a live chatstate indicator (`composing`, `paused` or `recording`) to a chat. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID")),
+    responses((status = 200, description = "Chatstate sent")),
+    tag = "chats", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn typing(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, jid)): Path<(String, String)>,
+    Json(body): Json<TypingState>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    if !matches!(body.state.as_str(), "composing" | "paused" | "recording") {
+        return Err(ApiError::bad_request(
+            "state deve ser composing, paused ou recording",
+        ));
+    }
+    let handle = state.instance(&auth, &id)?;
+    let chat: rz_client::Jid = jid
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
+    rz_client::send_typing_state(&handle.client, &chat, &body.state)
+        .await
+        .map_err(|e| ApiError::upstream(e.to_string()))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[utoipa::path(
+    get, path = "/instances/{id}/messages/{msg_id}/media",
+    summary = "Download received media",
+    description = "Returns the decrypted media file stored locally for a message. Returns 404 when the message has no media or has not been downloaded yet. **Scope:** `messages:read`.",
+    params(("id" = String, Path, description = "Instance id"), ("msg_id" = String, Path, description = "Message ID")),
+    responses(
+        (status = 200, description = "Decrypted media bytes"),
+        (status = 404, description = "Message or media file not found"),
+    ),
+    tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
+)]
+pub async fn download_media(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, msg_id)): Path<(String, String)>,
+) -> ApiResult<impl axum::response::IntoResponse> {
+    auth.require("messages:read")?;
+    let handle = state.instance(&auth, &id)?;
+    let msg = handle
+        .store
+        .message_by_id(&msg_id)
+        .map_err(store_err)?
+        .ok_or_else(|| ApiError::not_found("mensagem não encontrada"))?;
+    let path_str = msg
+        .media_path
+        .ok_or_else(|| ApiError::not_found("mensagem sem mídia baixada"))?;
+    let canonical = std::fs::canonicalize(&path_str)
+        .map_err(|_| ApiError::not_found("arquivo de mídia não encontrado em disco"))?;
+    let allowed_a = std::fs::canonicalize(rz_client::media_dir()).ok();
+    let allowed_b = std::fs::canonicalize(handle.dir.join("media")).ok();
+    let inside = allowed_a
+        .as_ref()
+        .is_some_and(|base| canonical.starts_with(base))
+        || allowed_b
+            .as_ref()
+            .is_some_and(|base| canonical.starts_with(base));
+    if !inside {
+        return Err(ApiError::not_found("arquivo de mídia indisponível"));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| {
+        tracing::error!("ler mídia {canonical:?}: {e}");
+        ApiError::internal("falha ao ler arquivo de mídia")
+    })?;
+    let mime = mime_guess::from_path(&canonical)
+        .first_raw()
+        .unwrap_or("application/octet-stream");
+    Ok(([(axum::http::header::CONTENT_TYPE, mime)], bytes))
 }

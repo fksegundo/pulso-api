@@ -53,6 +53,12 @@ pub async fn sse(
         .map(|e| e.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
     let chat = q.chat;
+    // Eventos de pareamento (QR) exigem instances:write ou admin — mesmo modelo de GET /qr
+    let can_see_pairing = auth
+        .grant
+        .scopes
+        .iter()
+        .any(|s| s == "admin" || s == "instances:write");
     let stream = BroadcastStream::new(handle.sse.subscribe()).filter_map(move |item| {
         let names = names.clone();
         let chat = chat.clone();
@@ -61,12 +67,11 @@ pub async fn sse(
                 Ok(v) => v,
                 Err(_) => return None, // lagged: cliente reconecta
             };
-            if !names.is_empty()
-                && !payload
-                    .get("event")
-                    .and_then(|e| e.as_str())
-                    .is_some_and(|e| names.iter().any(|n| n == e))
-            {
+            let ev_name = payload.get("event").and_then(|e| e.as_str()).unwrap_or("");
+            if !can_see_pairing && matches!(ev_name, "qr" | "pair_success" | "pair_error") {
+                return None;
+            }
+            if !names.is_empty() && !names.iter().any(|n| n == ev_name) {
                 return None;
             }
             if let Some(want) = &chat {
@@ -113,6 +118,7 @@ pub async fn webhook_test(
     let Some(url) = url else {
         return Err(ApiError::conflict("instância sem webhook_url configurado"));
     };
+    crate::webhook::validate_outbound_url(&url, state.config.allow_private_urls).await?;
     let payload = json!({
         "event": "test", "instance": id, "ts": crate::db::now(),
     });
@@ -120,6 +126,111 @@ pub async fn webhook_test(
         Ok(status) => Ok(Json(json!({
             "delivered": status.is_success(), "status": status.as_u16(),
         }))),
-        Err(e) => Ok(Json(json!({"delivered": false, "error": e.to_string()}))),
+        Err(e) => {
+            tracing::warn!("webhook test {id} falhou: {e}");
+            let reason = if e.is_timeout() {
+                "timeout na entrega do webhook"
+            } else if e.is_connect() {
+                "falha de conexão com o destino do webhook"
+            } else {
+                "erro de transporte na entrega do webhook"
+            };
+            Ok(Json(json!({"delivered": false, "error": reason})))
+        }
+    }
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct DeliveriesQuery {
+    /// Only return failed deliveries (DLQ).
+    pub failed: Option<bool>,
+    /// Maximum entries (default 50, max 200).
+    pub limit: Option<u32>,
+}
+
+#[utoipa::path(
+    get, path = "/instances/{id}/webhook/deliveries", params(DeliveriesQuery),
+    summary = "List webhook deliveries (history / DLQ)",
+    description = "Returns persisted webhook delivery attempts for an instance, newest first. Pass `failed=true` to inspect the dead-letter queue. **Scope:** `events:subscribe`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Webhook delivery records")),
+    tag = "events", security(("bearer" = ["events:subscribe"]), ("api_key" = []))
+)]
+pub async fn webhook_deliveries(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Query(q): Query<DeliveriesQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    auth.require("events:subscribe")?;
+    let _ = state.instance(&auth, &id)?;
+    let limit = q.limit.unwrap_or(50).min(200);
+    let items = state
+        .db
+        .list_webhook_deliveries(&id, q.failed.unwrap_or(false), limit)?;
+    Ok(Json(json!({"deliveries": items})))
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/webhook/deliveries/{delivery_id}/retry",
+    summary = "Retry a failed webhook delivery",
+    description = "Replays a stored webhook delivery payload once against the currently configured webhook URL (or the original URL if unchanged) and updates its delivery status. **Scope:** `events:subscribe`.",
+    params(
+        ("id" = String, Path, description = "Instance id"),
+        ("delivery_id" = i64, Path, description = "Delivery record id"),
+    ),
+    responses(
+        (status = 200, description = "Replay result"),
+        (status = 404, description = "Delivery record not found"),
+    ),
+    tag = "events", security(("bearer" = ["events:subscribe"]), ("api_key" = []))
+)]
+pub async fn webhook_retry(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, delivery_id)): Path<(String, i64)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    auth.require("events:subscribe")?;
+    let handle = state.instance(&auth, &id)?;
+    let (orig_url, payload_str) = state
+        .db
+        .get_webhook_delivery(&id, delivery_id)?
+        .ok_or_else(|| ApiError::not_found("entrega de webhook não encontrada"))?;
+    let (cfg_url, secret) = {
+        let cfg = handle.webhook.read().unwrap_or_else(|e| e.into_inner());
+        (cfg.url.clone(), cfg.secret.clone())
+    };
+    let url = cfg_url.unwrap_or(orig_url);
+    crate::webhook::validate_outbound_url(&url, state.config.allow_private_urls).await?;
+    let payload: serde_json::Value = serde_json::from_str(&payload_str)
+        .map_err(|_| ApiError::internal("payload armazenado inválido"))?;
+    match deliver_once(&state.manager.http, &url, secret.as_deref(), &payload).await {
+        Ok(status) => {
+            let ok = status.is_success();
+            let err = if ok {
+                None
+            } else {
+                Some(format!("HTTP {}", status.as_u16()))
+            };
+            state.db.update_webhook_delivery_retry(
+                delivery_id,
+                Some(status.as_u16()),
+                ok,
+                err.as_deref(),
+            );
+            Ok(Json(json!({"delivered": ok, "status": status.as_u16()})))
+        }
+        Err(e) => {
+            tracing::warn!("webhook retry {id}#{delivery_id} falhou: {e}");
+            state.db.update_webhook_delivery_retry(
+                delivery_id,
+                None,
+                false,
+                Some("erro de transporte"),
+            );
+            Ok(Json(
+                json!({"delivered": false, "error": "erro de transporte na entrega do webhook"}),
+            ))
+        }
     }
 }

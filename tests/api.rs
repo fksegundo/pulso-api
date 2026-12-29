@@ -19,9 +19,12 @@ fn test_state(admin_ui: bool) -> (AppState, tempfile::TempDir) {
         admin_ui,
         bootstrap_client_id: None,
         bootstrap_client_secret: None,
+        cors_origins: Vec::new(),
+        allow_private_urls: true,
+        log_json: false,
     };
     let db = Db::open(&dir.path().join("auth.db")).expect("auth.db");
-    bootstrap_admin(&db, Some("admin"), Some("s3cr3t")).expect("bootstrap");
+    bootstrap_admin(&db, Some("admin"), Some("s3cr3t-test-1234")).expect("bootstrap");
     (AppState::new(config, db), dir)
 }
 
@@ -79,7 +82,7 @@ async fn oauth_emite_e_rejeita() {
             "POST",
             "/oauth/token",
             Some(json!({
-                "grant_type": "client_credentials", "client_id": "admin", "client_secret": "s3cr3t"
+                "grant_type": "client_credentials", "client_id": "admin", "client_secret": "s3cr3t-test-1234"
             })),
             None,
         ),
@@ -109,7 +112,7 @@ async fn oauth_emite_e_rejeita() {
             "POST",
             "/oauth/token",
             Some(json!({
-                "grant_type": "password", "client_id": "admin", "client_secret": "s3cr3t"
+                "grant_type": "password", "client_id": "admin", "client_secret": "s3cr3t-test-1234"
             })),
             None,
         ),
@@ -122,7 +125,7 @@ async fn oauth_emite_e_rejeita() {
 async fn revogacao_de_jwt_imediata() {
     let (state, _d) = test_state(false);
     let app = build_router(state.clone());
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
     // cria segundo cliente e obtém token dele
     let (st, j) = call(
         &app,
@@ -170,7 +173,7 @@ async fn revogacao_de_jwt_imediata() {
 async fn api_key_escopos_e_expiracao() {
     let (state, _d) = test_state(false);
     let app = build_router(state.clone());
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
 
     // cria uma instância alvo e uma restrita
     for id in ["alvo1", "outra2"] {
@@ -244,7 +247,7 @@ async fn api_key_escopos_e_expiracao() {
 async fn instancias_crud_e_isolamento() {
     let (state, dir) = test_state(false);
     let app = build_router(state.clone());
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
 
     // id inválido (path traversal e chars)
     for bad in ["../x", "A", "com espaço", "x"] {
@@ -367,7 +370,7 @@ async fn webhook_assinatura_hmac() {
 
     let (state, _d) = test_state(false);
     let app = build_router(state.clone());
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
     let (st, _) = call(
         &app,
         req(
@@ -440,7 +443,7 @@ async fn token_throttle_e_auditoria_de_falhas() {
     let _ = &dir;
     let app = build_router(state.clone());
     // token admin válido antes de bloquear — para ler a auditoria depois
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
 
     // falhas com segredo errado: 401 até o limite, depois 429 mesmo com o certo
     for i in 1..=10 {
@@ -461,7 +464,7 @@ async fn token_throttle_e_auditoria_de_falhas() {
         req(
             "POST",
             "/oauth/token",
-            Some(json!({"grant_type":"client_credentials","client_id":"admin","client_secret":"s3cr3t"})),
+            Some(json!({"grant_type":"client_credentials","client_id":"admin","client_secret":"s3cr3t-test-1234"})),
             None,
         ),
     )
@@ -521,7 +524,7 @@ async fn clientes_fixos_validacao_e_conflito() {
     let (state, dir) = test_state(false);
     let _ = &dir;
     let app = build_router(state.clone());
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
 
     // id fixo inválido -> 400
     for bad in ["com espaço", "com/barra", "x"] {
@@ -579,7 +582,7 @@ async fn qr_exige_escopo_write() {
     let (state, dir) = test_state(false);
     let _ = &dir;
     let app = build_router(state.clone());
-    let admin = token_for(&state, &app, "admin", "s3cr3t").await;
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
     let (st, _) = call(
         &app,
         req(
@@ -642,4 +645,146 @@ async fn headers_de_seguranca_presentes() {
             "header {h}"
         );
     }
+}
+
+#[tokio::test]
+async fn headers_de_seguranca_tambem_no_painel_ui() {
+    let (state, _dir) = test_state(true);
+    let app = build_router(state);
+    let resp = app
+        .oneshot(req("GET", "/ui", None, None))
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("x-frame-options")
+            .and_then(|x| x.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(resp.headers().get("content-security-policy").is_some());
+}
+
+#[tokio::test]
+async fn deletar_e_recriar_instancia_solta_flock() {
+    let (state, _dir) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "recicla", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = call(
+        &app,
+        req("DELETE", "/instances/recicla", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Recriar imediatamente com o mesmo id só funciona se o ciclo de Arc foi
+    // quebrado e o flock do session.db foi liberado
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "recicla", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn patch_credenciais_readyz_metrics_e_dlq() {
+    let (state, _dir) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    // readyz
+    let (st, j) = call(&app, req("GET", "/readyz", None, None)).await;
+    assert_eq!(st, 200);
+    assert_eq!(j["ready"], true);
+
+    // metrics exige admin
+    let (st, _) = call(&app, req("GET", "/metrics", None, None)).await;
+    assert_eq!(st, 401);
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/metrics", None, Some(&admin)))
+        .await
+        .expect("metrics");
+    assert_eq!(resp.status(), 200);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes()
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(body.contains("pulso_instances_state"));
+
+    // criar cliente e atualizar escopos + rotacionar segredo
+    let (st, c) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/clients",
+            Some(json!({"name": "bot", "scopes": ["instances:read"]})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let cid = c["id"].as_str().expect("id");
+    let (st, upd) = call(
+        &app,
+        req(
+            "PATCH",
+            &format!("/admin/clients/{cid}"),
+            Some(json!({"scopes": ["instances:read", "messages:send"], "rotate_secret": true})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let new_secret = upd["secret"].as_str().expect("rotated secret");
+    let _tok = token_for(&state, &app, cid, new_secret).await;
+
+    // webhook deliveries (vazio inicialmente)
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "dlq1", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, deliv) = call(
+        &app,
+        req(
+            "GET",
+            "/instances/dlq1/webhook/deliveries?failed=true",
+            None,
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(deliv["deliveries"].is_array());
 }

@@ -22,6 +22,8 @@ pub const SCOPE_ADMIN: &str = "admin";
 pub const MAX_FAILS: u32 = 10;
 pub const FAIL_WINDOW_SECS: u64 = 300;
 
+const MAX_THROTTLE_ENTRIES: usize = 10_000;
+
 #[derive(Default)]
 pub struct TokenThrottle(
     std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
@@ -30,10 +32,14 @@ pub struct TokenThrottle(
 impl TokenThrottle {
     /// Instante em que o bloqueio expira, se o id estiver bloqueado agora.
     pub fn blocked(&self, client_id: &str) -> bool {
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(client_id) {
-            Some((fails, since)) => {
-                *fails >= MAX_FAILS && since.elapsed().as_secs() < FAIL_WINDOW_SECS
+            Some((fails, since)) if since.elapsed().as_secs() < FAIL_WINDOW_SECS => {
+                *fails >= MAX_FAILS
+            }
+            Some(_) => {
+                map.remove(client_id);
+                false
             }
             None => false,
         }
@@ -41,9 +47,17 @@ impl TokenThrottle {
 
     pub fn record_failure(&self, client_id: &str) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map
-            .entry(client_id.to_string())
-            .or_insert((0, std::time::Instant::now()));
+        if map.len() >= MAX_THROTTLE_ENTRIES {
+            map.retain(|_, (_, since)| since.elapsed().as_secs() < FAIL_WINDOW_SECS);
+            if map.len() >= MAX_THROTTLE_ENTRIES {
+                // Evict arbitrário caso esteja sob flood ativo
+                if let Some(k) = map.keys().next().cloned() {
+                    map.remove(&k);
+                }
+            }
+        }
+        let key: String = client_id.chars().take(128).collect();
+        let entry = map.entry(key).or_insert((0, std::time::Instant::now()));
         if entry.1.elapsed().as_secs() >= FAIL_WINDOW_SECS {
             *entry = (0, std::time::Instant::now());
         }

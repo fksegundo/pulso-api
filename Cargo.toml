@@ -1,6 +1,6 @@
 [package]
 name = "pulso-api"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.95"
@@ -14,10 +14,10 @@ admin-ui = []
 [dependencies]
 # Core do Pulso, travado por tag. Para desenvolver junto com o checkout
 # local copie .cargo/config.toml.example para .cargo/config.toml.
-# core-v0.2.1 inclui o fix do disconnect que disparava o driver de reconexão.
-rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.1" }
-rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.1" }
-rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.2.1" }
+# core-v0.3.0 inclui hardening de segurança, grupos completos, usync check_numbers e FTS5.
+rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.0" }
+rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.0" }
+rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.0" }
 
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
@@ -33,7 +33,9 @@ sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 getrandom = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots"] }
+subtle = "2"
+url = "2"
 utoipa = { version = "5", features = ["axum_extras"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde_urlencoded = "0.7"

@@ -107,30 +107,51 @@ pub struct SendMedia {
 
 const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 
-async fn resolve_media(http: &reqwest::Client, body: &SendMedia) -> ApiResult<(Vec<u8>, String)> {
+async fn resolve_media(
+    http: &reqwest::Client,
+    body: &SendMedia,
+    allow_private_urls: bool,
+) -> ApiResult<(Vec<u8>, String)> {
+    use futures_util::StreamExt;
     let data = if let Some(b64) = &body.base64 {
+        let trimmed = b64.trim();
+        // ~4/3 do limite em base64 — rejeita antes de alocar buffer gigante
+        if trimmed.len() > (MAX_MEDIA_BYTES / 3 + 1) * 4 + 4 {
+            return Err(ApiError::bad_request("mídia acima de 64MB"));
+        }
         base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
+            .decode(trimmed)
             .map_err(|_| ApiError::bad_request("base64 inválido"))?
     } else if let Some(url) = &body.url {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(ApiError::bad_request("url deve ser http(s)"));
-        }
-        let resp = http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| ApiError::bad_request(format!("baixar mídia: {e}")))?;
+        crate::webhook::validate_outbound_url(url, allow_private_urls).await?;
+        let resp = http.get(url).send().await.map_err(|e| {
+            tracing::warn!("baixar mídia {url}: {e}");
+            ApiError::bad_request("não foi possível baixar mídia da URL informada")
+        })?;
         if !resp.status().is_success() {
             return Err(ApiError::bad_request(format!(
                 "url respondeu {}",
                 resp.status()
             )));
         }
-        resp.bytes()
-            .await
-            .map_err(|e| ApiError::bad_request(format!("ler mídia: {e}")))?
-            .to_vec()
+        if let Some(len) = resp.content_length() {
+            if len > MAX_MEDIA_BYTES as u64 {
+                return Err(ApiError::bad_request("mídia acima de 64MB"));
+            }
+        }
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| {
+                tracing::warn!("ler stream de mídia: {e}");
+                ApiError::bad_request("falha ao ler corpo da mídia")
+            })?;
+            if out.len().saturating_add(chunk.len()) > MAX_MEDIA_BYTES {
+                return Err(ApiError::bad_request("mídia acima de 64MB"));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        out
     } else {
         return Err(ApiError::bad_request("informe `base64` ou `url`"));
     };
@@ -175,7 +196,8 @@ pub async fn send_media(
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
     let jid = parse_jid(&body.to)?;
-    let (data, mime) = resolve_media(&state.manager.http, &body).await?;
+    let (data, mime) =
+        resolve_media(&state.manager.http, &body, state.config.allow_private_urls).await?;
     let cap = body.caption.as_deref();
     let client = &handle.client;
     let result = match body.kind.as_str() {
@@ -317,5 +339,161 @@ pub async fn revoke(
     let msg_id = rz_client::send_revoke(&handle.client, &jid, &body.msg_id, body.from_me)
         .await
         .map_err(upstream)?;
+    Ok(Json(json!({"id": msg_id})))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SendContact {
+    #[schema(example = "5511999999999")]
+    pub to: String,
+    #[schema(example = "Ada Lovelace")]
+    pub display_name: String,
+    #[schema(example = "+5511988887777")]
+    pub phone: String,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/messages/contact", request_body = SendContact,
+    summary = "Send a contact card (vCard)",
+    description = "Shares a vCard 3.0 contact card in a chat. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Contact sent")),
+    tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn send_contact(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<SendContact>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    let handle = state.instance(&auth, &id)?;
+    let jid = parse_jid(&body.to)?;
+    let msg_id = rz_client::send_contact(&handle.client, &jid, &body.display_name, &body.phone)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(json!({"id": msg_id})))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SendGif {
+    #[schema(example = "5511999999999")]
+    pub to: String,
+    /// MP4 video bytes as base64 (or provide `url`).
+    pub base64: Option<String>,
+    /// Public HTTP(S) URL of an MP4 GIF loop.
+    pub url: Option<String>,
+    pub caption: Option<String>,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/messages/gif", request_body = SendGif,
+    summary = "Send a GIF animation",
+    description = "Sends an animated MP4 loop rendered inline as a WhatsApp GIF. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "GIF sent")),
+    tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn send_gif(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<SendGif>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    let handle = state.instance(&auth, &id)?;
+    let jid = parse_jid(&body.to)?;
+    let media_req = SendMedia {
+        to: body.to,
+        kind: "video".into(),
+        base64: body.base64,
+        url: body.url,
+        mimetype: Some("video/mp4".into()),
+        caption: body.caption.clone(),
+        filename: None,
+    };
+    let (data, _) = resolve_media(
+        &state.manager.http,
+        &media_req,
+        state.config.allow_private_urls,
+    )
+    .await?;
+    let msg_id = rz_client::send_gif(&handle.client, &jid, &data, body.caption.as_deref())
+        .await
+        .map_err(upstream)?;
+    Ok(Json(json!({"id": msg_id})))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct TextStatus {
+    #[schema(example = "Online via pulso-api!")]
+    pub text: String,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/status/text", request_body = TextStatus,
+    summary = "Post a text Status (Story)",
+    description = "Publishes a text Status to `status@broadcast`. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Status published")),
+    tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn post_text_status(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<TextStatus>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    let handle = state.instance(&auth, &id)?;
+    let msg_id = rz_client::post_text_status(&handle.client, &body.text)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(json!({"id": msg_id})))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ImageStatus {
+    pub base64: Option<String>,
+    pub url: Option<String>,
+    pub mimetype: Option<String>,
+    pub caption: Option<String>,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/status/image", request_body = ImageStatus,
+    summary = "Post an image Status (Story)",
+    description = "Publishes an image Status to `status@broadcast`. **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id")),
+    responses((status = 200, description = "Image status published")),
+    tag = "messages", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn post_image_status(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<ImageStatus>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    let handle = state.instance(&auth, &id)?;
+    let media_req = SendMedia {
+        to: "status@broadcast".into(),
+        kind: "image".into(),
+        base64: body.base64,
+        url: body.url,
+        mimetype: body.mimetype,
+        caption: body.caption.clone(),
+        filename: None,
+    };
+    let (data, mime) = resolve_media(
+        &state.manager.http,
+        &media_req,
+        state.config.allow_private_urls,
+    )
+    .await?;
+    let msg_id =
+        rz_client::post_image_status(&handle.client, &data, &mime, body.caption.as_deref(), "")
+            .await
+            .map_err(upstream)?;
     Ok(Json(json!({"id": msg_id})))
 }

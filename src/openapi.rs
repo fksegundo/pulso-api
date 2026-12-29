@@ -10,7 +10,7 @@ use crate::{auth::routes as a, routes::*};
 #[openapi(
     info(
         title = "pulso-api",
-        version = "0.1.0",
+        version = "0.2.0",
         description = "Multi-account WhatsApp HTTP API built on [pulso](https://github.com/fksegundo/pulso).\n\
 \n\
 ## Authentication\n\
@@ -23,7 +23,7 @@ Two credential types share the same authorization engine:\n\
 Credentials also carry an instance allowlist (`[\"*\"]` or explicit ids) — a request fails with 403 when the target instance is not allowed, even with the right scope.\n\
 \n\
 ## Errors\n\
-`{\"error\":{\"message\":\"...\"}}` with idiomatic status codes: 400 invalid input, 401 bad/expired/revoked credential,\n\
+`{\"error\":{\"code\":\"...\",\"message\":\"...\"}}` with idiomatic status codes: 400 invalid input, 401 bad/expired/revoked credential,\n\
 403 missing scope or instance not allowed, 404 unknown instance, 409 wrong instance state (not connected, not pairing), 502 WhatsApp upstream failure.\n\
 \n\
 ## Events\n\
@@ -38,18 +38,21 @@ HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) wi
         (name = "auth", description = "OAuth2 token issuance"),
         (name = "admin", description = "Credential management and audit — requires the `admin` scope"),
         (name = "instances", description = "Multi-account lifecycle: create, pair, connect, wipe"),
-        (name = "messages", description = "Sending: text, media, reactions, edits, revocations"),
-        (name = "chats", description = "Reading: chat list, local history, FTS5 search, backfill"),
-        (name = "groups", description = "Group creation, membership and subject"),
-        (name = "events", description = "Real-time delivery: SSE streams and webhook testing"),
+        (name = "messages", description = "Sending: text, media, contacts, GIFs, Status, reactions, edits, revocations"),
+        (name = "chats", description = "Reading: chat list, history, FTS5 search, media download, read/typing, backfill"),
+        (name = "contacts", description = "Number verification (usync), avatars and presence subscriptions"),
+        (name = "groups", description = "Group creation, membership, invites, subject, description and leave"),
+        (name = "events", description = "Real-time delivery: SSE streams, webhook testing and DLQ/retry"),
     ),
     paths(
         a::token,
         a::create_client,
         a::list_clients,
+        a::update_client,
         a::revoke_client,
         a::create_api_key,
         a::list_api_keys,
+        a::update_api_key,
         a::revoke_api_key,
         a::audit,
         instances::create,
@@ -66,21 +69,40 @@ HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) wi
         messages::react,
         messages::edit,
         messages::revoke,
+        messages::send_contact,
+        messages::send_gif,
+        messages::post_text_status,
+        messages::post_image_status,
         chats::list,
         chats::messages,
         chats::search,
         chats::backfill,
+        chats::mark_read,
+        chats::typing,
+        chats::download_media,
+        contacts::check_numbers,
+        contacts::avatar,
+        contacts::subscribe_presence,
         groups::create,
         groups::members,
         groups::subject,
+        groups::participants,
+        groups::invite_code,
+        groups::revoke_invite,
+        groups::leave,
+        groups::description,
         events::sse,
         events::webhook_test,
+        events::webhook_deliveries,
+        events::webhook_retry,
     ),
     components(schemas(
         a::TokenRequest,
         a::TokenResponse,
         a::CreateClient,
+        a::UpdateClient,
         a::CreateApiKey,
+        a::UpdateApiKey,
         instances::CreateInstance,
         instances::UpdateInstance,
         messages::SendText,
@@ -88,8 +110,17 @@ HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) wi
         messages::React,
         messages::Edit,
         messages::Revoke,
+        messages::SendContact,
+        messages::SendGif,
+        messages::TextStatus,
+        messages::ImageStatus,
+        chats::MarkRead,
+        chats::TypingState,
+        contacts::CheckNumbers,
         groups::CreateGroup,
         groups::SetSubject,
+        groups::UpdateParticipants,
+        groups::SetDescription,
     ))
 )]
 struct ApiDoc;

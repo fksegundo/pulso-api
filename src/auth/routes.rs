@@ -83,27 +83,36 @@ pub async fn token(State(state): State<AppState>, req: Request) -> ApiResult<Jso
             "grant_type deve ser client_credentials",
         ));
     }
-    if state.throttle.blocked(&form.client_id) {
-        state
-            .db
-            .audit(&form.client_id, "oauth.token.throttled", None);
+    let safe_cid: String = form.client_id.chars().take(64).collect();
+    if state.throttle.blocked(&safe_cid) {
+        state.db.audit(&safe_cid, "oauth.token.throttled", None);
         return Err(ApiError::too_many(format!(
             "tentativas demais para este client_id — aguarde {}s",
             super::FAIL_WINDOW_SECS
         )));
     }
-    let grant = match state
-        .db
-        .verify_client(&form.client_id, &form.client_secret)?
-    {
+    // Argon2id roda em spawn_blocking limitado por semáforo para não travar o runtime Tokio
+    let _permit = state
+        .argon_sem
+        .acquire()
+        .await
+        .map_err(|_| ApiError::internal("semáforo de autenticação fechado"))?;
+    let db = std::sync::Arc::clone(&state.db);
+    let cid = form.client_id.clone();
+    let csec = form.client_secret.clone();
+    let verified = tokio::task::spawn_blocking(move || db.verify_client(&cid, &csec))
+        .await
+        .map_err(|_| ApiError::internal("falha interna na verificação de credencial"))??;
+    drop(_permit);
+    let grant = match verified {
         Some(g) => {
-            state.throttle.record_success(&form.client_id);
+            state.throttle.record_success(&safe_cid);
             g
         }
         None => {
             // auditoria sem segredo — visibilidade de força bruta
-            state.throttle.record_failure(&form.client_id);
-            state.db.audit(&form.client_id, "oauth.token.failed", None);
+            state.throttle.record_failure(&safe_cid);
+            state.db.audit(&safe_cid, "oauth.token.failed", None);
             return Err(ApiError::unauthorized(
                 "client_id ou client_secret inválidos",
             ));
@@ -191,6 +200,11 @@ pub fn bootstrap_admin(
                     "PULSO_ADMIN_CLIENT_ID inválido: use [a-zA-Z0-9._-]{2,64}",
                 ));
             }
+            if s.len() < 12 {
+                return Err(ApiError::bad_request(
+                    "PULSO_ADMIN_CLIENT_SECRET deve ter pelo menos 12 caracteres",
+                ));
+            }
             if s.len() < 16 {
                 tracing::warn!(
                     "PULSO_ADMIN_CLIENT_SECRET curto (<16 chars) — prefira um segredo aleatório longo"
@@ -239,6 +253,11 @@ pub async fn create_client(
                     "client_id inválido: use [a-zA-Z0-9._-]{2,64}",
                 ));
             }
+            if s.len() < 12 {
+                return Err(ApiError::bad_request(
+                    "client_secret fixo deve ter pelo menos 12 caracteres",
+                ));
+            }
             if s.len() < 16 {
                 tracing::warn!(
                     "cliente '{}': segredo fixo curto (<16 chars) — prefira gerar aleatório",
@@ -284,6 +303,57 @@ pub async fn list_clients(
 ) -> ApiResult<Json<Vec<GrantInfo>>> {
     auth.require(super::SCOPE_ADMIN)?;
     Ok(Json(state.db.list_clients()?))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateClient {
+    pub name: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub instances: Option<Vec<String>>,
+    /// When `true`, generates a new secret and returns it once.
+    #[serde(default)]
+    pub rotate_secret: bool,
+}
+
+#[utoipa::path(
+    patch, path = "/admin/clients/{id}", request_body = UpdateClient,
+    summary = "Update OAuth client",
+    description = "Updates name, scopes or instance allowlist of an active OAuth client, and optionally rotates its secret without revoking the client id. **Scope:** `admin`.",
+    params(("id" = String, Path, description = "Client id")),
+    responses((status = 200, description = "Client updated"), (status = 404, description = "Client not found or revoked")),
+    tag = "admin", security(("bearer" = ["admin"]))
+)]
+pub async fn update_client(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateClient>,
+) -> ApiResult<Json<Value>> {
+    auth.require(super::SCOPE_ADMIN)?;
+    if let Some(ref scopes) = body.scopes {
+        validate_scopes(scopes)?;
+    }
+    let instances = body
+        .instances
+        .map(|v| if v.is_empty() { vec!["*".into()] } else { v });
+    let Some(rotated) = state.db.update_client(
+        &id,
+        body.name.as_deref(),
+        body.scopes.as_deref(),
+        instances.as_deref(),
+        body.rotate_secret,
+    )?
+    else {
+        return Err(ApiError::not_found("cliente não encontrado ou já revogado"));
+    };
+    state
+        .db
+        .audit(&auth.grant.id, "admin.client.update", Some(&id));
+    let mut out = json!({"updated": true, "id": id});
+    if let Some(sec) = rotated {
+        out["secret"] = json!(sec);
+    }
+    Ok(Json(out))
 }
 
 #[utoipa::path(
@@ -369,6 +439,56 @@ pub async fn list_api_keys(
     Ok(Json(state.db.list_api_keys()?))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateApiKey {
+    pub name: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub instances: Option<Vec<String>>,
+    #[serde(default)]
+    pub expires_at: Option<Option<i64>>,
+}
+
+#[utoipa::path(
+    patch, path = "/admin/api-keys/{id}", request_body = UpdateApiKey,
+    summary = "Update API key",
+    description = "Updates name, scopes, instance allowlist or expiry of an active API key. **Scope:** `admin`.",
+    params(("id" = String, Path, description = "API key id")),
+    responses((status = 200, description = "API key updated"), (status = 404, description = "API key not found or revoked")),
+    tag = "admin", security(("bearer" = ["admin"]))
+)]
+pub async fn update_api_key(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateApiKey>,
+) -> ApiResult<Json<Value>> {
+    auth.require(super::SCOPE_ADMIN)?;
+    if let Some(ref scopes) = body.scopes {
+        validate_scopes(scopes)?;
+    }
+    if let Some(Some(exp)) = body.expires_at {
+        if exp <= now() {
+            return Err(ApiError::bad_request("expires_at já passou"));
+        }
+    }
+    let instances = body
+        .instances
+        .map(|v| if v.is_empty() { vec!["*".into()] } else { v });
+    if !state.db.update_api_key(
+        &id,
+        body.name.as_deref(),
+        body.scopes.as_deref(),
+        instances.as_deref(),
+        body.expires_at,
+    )? {
+        return Err(ApiError::not_found("api key não encontrada ou já revogada"));
+    }
+    state
+        .db
+        .audit(&auth.grant.id, "admin.apikey.update", Some(&id));
+    Ok(Json(json!({"updated": true, "id": id})))
+}
+
 #[utoipa::path(
     delete, path = "/admin/api-keys/{id}",
     summary = "Revoke API key",
@@ -398,8 +518,11 @@ pub async fn revoke_api_key(
 #[utoipa::path(
     get, path = "/admin/audit",
     summary = "Read the audit trail",
-    description = "Returns the most recent administrative actions (token issuance, credential management, instance lifecycle), newest first. Each entry has `ts`, `actor`, `action` and `target`.",
-    params(("limit" = Option<u32>, Query, description = "maximum entries (default 100, max 1000)")),
+    description = "Returns the most recent administrative actions (token issuance, credential management, instance lifecycle), newest first. Supports pagination via `limit` and `offset`. Each entry has `ts`, `actor`, `action` and `target`.",
+    params(
+        ("limit" = Option<u32>, Query, description = "maximum entries (default 100, max 1000)"),
+        ("offset" = Option<u32>, Query, description = "pagination offset (default 0)"),
+    ),
     responses((status = 200, description = "Audit trail entries")),
     tag = "admin", security(("bearer" = ["admin"]))
 )]
@@ -414,5 +537,6 @@ pub async fn audit(
         .and_then(|v| v.parse().ok())
         .unwrap_or(100u32)
         .min(1000);
-    Ok(Json(state.db.recent_audit(limit)?))
+    let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0u32);
+    Ok(Json(state.db.recent_audit(limit, offset)?))
 }

@@ -48,7 +48,7 @@ pub struct InstanceHandle {
     pub sse: broadcast::Sender<Value>,
     pub webhook: RwLock<WebhookCfg>,
     /// eventos filtrados prontos para o dispatcher de webhook
-    pub webhook_tx: mpsc::UnboundedSender<Value>,
+    pub webhook_tx: mpsc::Sender<Value>,
     /// true enquanto queremos estar conectados (desligado por disconnect/logout)
     pub wants_connection: AtomicBool,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -66,10 +66,10 @@ impl InstanceHandle {
     pub fn set_webhook(&self, cfg: WebhookCfg) {
         *self.webhook.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
-}
 
-impl Drop for InstanceHandle {
-    fn drop(&mut self) {
+    /// Aborta explicitamente as tasks internas para quebrar o ciclo de `Arc`
+    /// e garantir liberação imediata do `Store` e do `flock`.
+    pub fn shutdown_tasks(&self) {
         for t in self
             .tasks
             .lock()
@@ -78,6 +78,12 @@ impl Drop for InstanceHandle {
         {
             t.abort();
         }
+    }
+}
+
+impl Drop for InstanceHandle {
+    fn drop(&mut self) {
+        self.shutdown_tasks();
     }
 }
 
@@ -122,8 +128,11 @@ async fn consume_events(handle: Arc<InstanceHandle>) {
                     cfg.url.is_some()
                         && (cfg.events.is_empty() || cfg.events.iter().any(|e| e == name))
                 };
-                if wants {
-                    let _ = handle.webhook_tx.send(payload);
+                if wants && handle.webhook_tx.try_send(payload).is_err() {
+                    tracing::warn!(
+                        "instância {}: fila de webhook cheia, evento {name} descartado",
+                        handle.id
+                    );
                 }
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -146,22 +155,38 @@ pub fn open_instance(
     data_dir: &std::path::Path,
     row: &InstanceRow,
     http: reqwest::Client,
+    db: Arc<crate::db::Db>,
+    allow_private_urls: bool,
 ) -> crate::error::ApiResult<Arc<InstanceHandle>> {
     use crate::error::ApiError;
     let dir = data_dir.join("instances").join(&row.id);
-    std::fs::create_dir_all(dir.join("media"))
-        .map_err(|e| ApiError::internal(format!("criar dir da instância: {e}")))?;
+    std::fs::create_dir_all(dir.join("media")).map_err(|e| {
+        tracing::error!("criar dir da instância {}: {e}", row.id);
+        ApiError::internal("falha ao inicializar diretório da instância")
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(dir.join("media"), std::fs::Permissions::from_mode(0o700));
+    }
     let store = Store::open_locked(&dir.join("session.db")).map_err(|e| match e {
         rz_store::StoreError::Locked(p) => {
-            ApiError::conflict(format!("sessão já em uso por outro processo (trava {p:?})"))
+            tracing::warn!("sessão {} já travada em {p:?}", row.id);
+            ApiError::conflict("sessão já em uso por outro processo")
         }
-        other => ApiError::internal(format!("abrir session.db: {other}")),
+        other => {
+            tracing::error!("abrir session.db da instância {}: {other}", row.id);
+            ApiError::internal("falha ao abrir armazenamento da instância")
+        }
     })?;
     let store = Arc::new(store);
-    let client = Client::new(Arc::clone(&store))
-        .map_err(|e| ApiError::internal(format!("criar cliente: {e}")))?;
+    let client = Client::new(Arc::clone(&store)).map_err(|e| {
+        tracing::error!("criar cliente da instância {}: {e}", row.id);
+        ApiError::internal("falha ao inicializar cliente WhatsApp")
+    })?;
     let (sse, _) = broadcast::channel(512);
-    let (webhook_tx, webhook_rx) = mpsc::unbounded_channel();
+    let (webhook_tx, webhook_rx) = mpsc::channel(256);
     let handle = Arc::new(InstanceHandle {
         id: row.id.clone(),
         dir,
@@ -184,6 +209,8 @@ pub fn open_instance(
         Arc::clone(&handle),
         webhook_rx,
         http,
+        db,
+        allow_private_urls,
     ));
     *handle.tasks.lock().unwrap_or_else(|e| e.into_inner()) = vec![t1, t2];
     Ok(handle)

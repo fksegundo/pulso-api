@@ -310,13 +310,37 @@ async function showQr(id) {
   } catch(e) { document.getElementById('qr_'+id).innerHTML = '<span class="muted">'+esc(e.message)+'</span>'; }
 }
 function liveCard(i) {
-  if (evtSources[i.id]) evtSources[i.id].close();
-  const es = new EventSource(`/instances/${i.id}/events`);
-  evtSources[i.id] = es;
-  for (const ev of ['qr','connected','disconnected','logged_out','pair_success']) {
-    es.addEventListener(ev, () => setTimeout(refreshInstances, 300));
-  }
-  es.addEventListener('qr', () => setTimeout(() => showQr(i.id), 300));
+  if (evtSources[i.id]) evtSources[i.id].abort();
+  const ctrl = new AbortController();
+  evtSources[i.id] = ctrl;
+  (async () => {
+    try {
+      const resp = await fetch(`/instances/${i.id}/events`, {
+        headers: { 'Authorization': 'Bearer ' + token },
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || !resp.body) return;
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const m = chunk.match(/^event:\s*(.+)$/m);
+          const ev = m ? m[1].trim() : '';
+          if (['qr','connected','disconnected','logged_out','pair_success'].includes(ev)) {
+            setTimeout(refreshInstances, 300);
+          }
+          if (ev === 'qr') setTimeout(() => showQr(i.id), 300);
+        }
+      }
+    } catch (_) {}
+  })();
 }
 async function refreshInstances() {
   if (!token) return;

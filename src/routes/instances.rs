@@ -110,9 +110,7 @@ pub async fn create(
     };
     auth.require_instance(&id)?;
     if let Some(u) = &body.webhook_url {
-        if !(u.starts_with("http://") || u.starts_with("https://")) {
-            return Err(ApiError::bad_request("webhook_url deve ser http(s)"));
-        }
+        crate::webhook::validate_url_syntax(u, state.config.allow_private_urls)?;
     }
     let row = InstanceRow {
         id: id.clone(),
@@ -197,9 +195,7 @@ pub async fn update(
         .ok_or_else(|| ApiError::not_found("instância não existe"))?;
     if let Some(v) = body.webhook_url {
         if let Some(u) = &v {
-            if !(u.starts_with("http://") || u.starts_with("https://")) {
-                return Err(ApiError::bad_request("webhook_url deve ser http(s)"));
-            }
+            crate::webhook::validate_url_syntax(u, state.config.allow_private_urls)?;
         }
         row.webhook_url = v;
     }
@@ -237,6 +233,9 @@ pub async fn remove(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     auth.require("instances:write")?;
+    if !valid_instance_id(&id) {
+        return Err(ApiError::bad_request("id de instância inválido"));
+    }
     auth.require_instance(&id)?;
     if state.db.get_instance(&id)?.is_none() {
         return Err(ApiError::not_found("instância não existe"));
@@ -244,13 +243,16 @@ pub async fn remove(
     if let Some(h) = state.manager.get(&id) {
         state.manager.disconnect(&h).await;
     }
-    // solta o flock antes de apagar o diretório
-    state.manager.drop_handle(&id);
+    // remove do banco primeiro para evitar reabertura concorrente antes de remover o diretório
     state.db.delete_instance(&id)?;
+    // solta o handle (aborta tasks e libera flock) antes de apagar o diretório
+    state.manager.drop_handle(&id);
     let dir = state.config.data_dir.join("instances").join(&id);
     if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .map_err(|e| ApiError::internal(format!("remover diretório: {e}")))?;
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            tracing::error!("remover diretório da instância {id}: {e}");
+            ApiError::internal("falha ao remover diretório da instância")
+        })?;
     }
     state.db.audit(&auth.grant.id, "instance.delete", Some(&id));
     Ok(Json(json!({"deleted": true})))

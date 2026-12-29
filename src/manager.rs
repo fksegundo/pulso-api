@@ -27,19 +27,39 @@ pub fn new_instance_id() -> ApiResult<String> {
 pub struct InstanceManager {
     pub data_dir: PathBuf,
     pub http: reqwest::Client,
+    pub db: Arc<Db>,
+    pub allow_private_urls: bool,
     handles: RwLock<HashMap<String, Arc<InstanceHandle>>>,
 }
 
 impl InstanceManager {
-    pub fn new(data_dir: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf, db: Arc<Db>, allow_private_urls: bool) -> Self {
         Self {
             data_dir,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            db,
+            allow_private_urls,
             handles: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn state_counts(&self) -> (usize, usize, usize, usize, usize) {
+        let map = self.handles.read().unwrap_or_else(|e| e.into_inner());
+        let (mut disc, mut conn_ing, mut qr, mut conn, mut out) = (0, 0, 0, 0, 0);
+        for h in map.values() {
+            match h.state() {
+                InstanceState::Disconnected => disc += 1,
+                InstanceState::Connecting => conn_ing += 1,
+                InstanceState::Qr => qr += 1,
+                InstanceState::Connected => conn += 1,
+                InstanceState::LoggedOut => out += 1,
+            }
+        }
+        (disc, conn_ing, qr, conn, out)
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<InstanceHandle>> {
@@ -50,27 +70,38 @@ impl InstanceManager {
             .cloned()
     }
 
-    /// Garante handle aberto para `row` (cria se ainda não existe).
+    /// Garante handle aberto para `row` (cria se ainda não existe),
+    /// serializado por lock de escrita para evitar corrida no `flock`.
     pub fn ensure(&self, row: &InstanceRow) -> ApiResult<Arc<InstanceHandle>> {
         if let Some(h) = self.get(&row.id) {
             return Ok(h);
         }
-        let handle = open_instance(&self.data_dir, row, self.http.clone())?;
-        self.handles
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(row.id.clone(), Arc::clone(&handle));
+        let mut map = self.handles.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = map.get(&row.id) {
+            return Ok(Arc::clone(h));
+        }
+        let handle = open_instance(
+            &self.data_dir,
+            row,
+            self.http.clone(),
+            Arc::clone(&self.db),
+            self.allow_private_urls,
+        )?;
+        map.insert(row.id.clone(), Arc::clone(&handle));
         Ok(handle)
     }
 
-    /// Solta o handle (mata tasks, fecha banco, solta o flock). Não apaga
-    /// o diretório — isso é decisão da rota DELETE.
+    /// Solta o handle (aborta tasks para quebrar o ciclo de Arc, fecha banco
+    /// e solta o flock). Não apaga o diretório — isso é decisão da rota DELETE.
     pub fn drop_handle(&self, id: &str) {
-        // o Drop do handle aborta as tasks e o do Store solta o flock
-        self.handles
+        let removed = self
+            .handles
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        if let Some(h) = removed {
+            h.shutdown_tasks();
+        }
     }
 
     /// Sobe todas as instâncias com `auto_connect` e inicia a conexão.

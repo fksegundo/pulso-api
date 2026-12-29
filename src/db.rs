@@ -49,6 +49,19 @@ CREATE TABLE IF NOT EXISTS audit (
     action TEXT NOT NULL,
     target TEXT
 );
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    url TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status_code INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wh_deliv_inst ON webhook_deliveries(instance_id, id DESC);
 ";
 
 pub fn now() -> i64 {
@@ -78,11 +91,7 @@ fn sha256_hex(s: &str) -> String {
 /// Comparação em tempo constante — verificadores de credencial não vazam
 /// prefixo por timing.
 fn ct_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    bool::from(subtle::ConstantTimeEq::ct_eq(a.as_bytes(), b.as_bytes()))
 }
 
 fn argon() -> Argon2<'static> {
@@ -149,6 +158,21 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            if Path::new(&wal).exists() {
+                let _ = std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600));
+            }
+            let mut shm = path.as_os_str().to_os_string();
+            shm.push("-shm");
+            if Path::new(&shm).exists() {
+                let _ = std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o600));
+            }
+        }
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -436,6 +460,189 @@ impl Db {
 
     // ---------- auditoria ----------
 
+    pub fn ping(&self) -> ApiResult<()> {
+        let _: i64 = self.conn().query_row("SELECT 1", [], |r| r.get(0))?;
+        Ok(())
+    }
+
+    pub fn update_client(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        scopes: Option<&[String]>,
+        instances: Option<&[String]>,
+        rotate_secret: bool,
+    ) -> ApiResult<Option<Option<String>>> {
+        let existing: Option<(String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT name,scopes,instances FROM oauth_clients WHERE id=? AND revoked=0",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((cur_name, cur_scopes, cur_instances)) = existing else {
+            return Ok(None);
+        };
+        let new_name = name.unwrap_or(&cur_name);
+        let new_scopes = scopes.map(to_json).unwrap_or(cur_scopes);
+        let new_instances = instances.map(to_json).unwrap_or(cur_instances);
+        let rotated = if rotate_secret {
+            let secret = b64(&random_bytes::<32>()?);
+            let hash = hash_secret(&secret)?;
+            self.conn().execute(
+                "UPDATE oauth_clients SET name=?,scopes=?,instances=?,secret_hash=? WHERE id=?",
+                params![new_name, new_scopes, new_instances, hash, id],
+            )?;
+            Some(secret)
+        } else {
+            self.conn().execute(
+                "UPDATE oauth_clients SET name=?,scopes=?,instances=? WHERE id=?",
+                params![new_name, new_scopes, new_instances, id],
+            )?;
+            None
+        };
+        Ok(Some(rotated))
+    }
+
+    pub fn update_api_key(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        scopes: Option<&[String]>,
+        instances: Option<&[String]>,
+        expires_at: Option<Option<i64>>,
+    ) -> ApiResult<bool> {
+        let existing: Option<(String, String, String, Option<i64>)> = self
+            .conn()
+            .query_row(
+                "SELECT name,scopes,instances,expires_at FROM api_keys WHERE id=? AND revoked=0",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((cur_name, cur_scopes, cur_instances, cur_exp)) = existing else {
+            return Ok(false);
+        };
+        let new_name = name.unwrap_or(&cur_name);
+        let new_scopes = scopes.map(to_json).unwrap_or(cur_scopes);
+        let new_instances = instances.map(to_json).unwrap_or(cur_instances);
+        let new_exp = expires_at.unwrap_or(cur_exp);
+        self.conn().execute(
+            "UPDATE api_keys SET name=?,scopes=?,instances=?,expires_at=? WHERE id=?",
+            params![new_name, new_scopes, new_instances, new_exp, id],
+        )?;
+        Ok(true)
+    }
+
+    // ---------- histórico / DLQ de webhooks ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_webhook_delivery(
+        &self,
+        instance_id: &str,
+        event: &str,
+        url: &str,
+        payload: &str,
+        status_code: Option<u16>,
+        attempts: u32,
+        delivered: bool,
+        last_error: Option<&str>,
+    ) {
+        let _ = self.conn().execute(
+            "INSERT INTO webhook_deliveries (instance_id,event,url,payload,status_code,attempts,delivered,last_error,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            params![
+                instance_id,
+                event,
+                url,
+                payload,
+                status_code.map(i64::from),
+                i64::from(attempts),
+                i64::from(delivered),
+                last_error,
+                now()
+            ],
+        );
+    }
+
+    pub fn list_webhook_deliveries(
+        &self,
+        instance_id: &str,
+        only_failed: bool,
+        limit: u32,
+    ) -> ApiResult<Vec<serde_json::Value>> {
+        let conn = self.conn();
+        let sql = if only_failed {
+            "SELECT id,event,url,status_code,attempts,delivered,last_error,created_at FROM webhook_deliveries WHERE instance_id=?1 AND delivered=0 ORDER BY id DESC LIMIT ?2"
+        } else {
+            "SELECT id,event,url,status_code,attempts,delivered,last_error,created_at FROM webhook_deliveries WHERE instance_id=?1 ORDER BY id DESC LIMIT ?2"
+        };
+        let mut st = conn.prepare(sql)?;
+        let rows = st
+            .query_map(params![instance_id, limit], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "event": r.get::<_, String>(1)?,
+                    "url": r.get::<_, String>(2)?,
+                    "status_code": r.get::<_, Option<i64>>(3)?,
+                    "attempts": r.get::<_, i64>(4)?,
+                    "delivered": r.get::<_, i64>(5)? != 0,
+                    "last_error": r.get::<_, Option<String>>(6)?,
+                    "created_at": r.get::<_, i64>(7)?,
+                }))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_webhook_delivery(
+        &self,
+        instance_id: &str,
+        delivery_id: i64,
+    ) -> ApiResult<Option<(String, String)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT url,payload FROM webhook_deliveries WHERE id=?1 AND instance_id=?2",
+                params![delivery_id, instance_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn update_webhook_delivery_retry(
+        &self,
+        delivery_id: i64,
+        status_code: Option<u16>,
+        delivered: bool,
+        last_error: Option<&str>,
+    ) {
+        let _ = self.conn().execute(
+            "UPDATE webhook_deliveries SET status_code=?1, delivered=?2, last_error=?3, attempts=attempts+1 WHERE id=?4",
+            params![status_code.map(i64::from), i64::from(delivered), last_error, delivery_id],
+        );
+    }
+
+    pub fn webhook_delivery_counts(&self) -> (i64, i64) {
+        let ok = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM webhook_deliveries WHERE delivered=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let fail = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM webhook_deliveries WHERE delivered=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (ok, fail)
+    }
+
     pub fn audit(&self, actor: &str, action: &str, target: Option<&str>) {
         let _ = self.conn().execute(
             "INSERT INTO audit (ts,actor,action,target) VALUES (?,?,?,?)",
@@ -443,13 +650,13 @@ impl Db {
         );
     }
 
-    pub fn recent_audit(&self, limit: u32) -> ApiResult<Vec<serde_json::Value>> {
+    pub fn recent_audit(&self, limit: u32, offset: u32) -> ApiResult<Vec<serde_json::Value>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT ts,actor,action,target FROM audit ORDER BY ts DESC, rowid DESC LIMIT ?",
+            "SELECT ts,actor,action,target FROM audit ORDER BY ts DESC, rowid DESC LIMIT ?1 OFFSET ?2",
         )?;
         let rows = st
-            .query_map([limit], |r| {
+            .query_map(params![limit, offset], |r| {
                 Ok(serde_json::json!({
                     "ts": r.get::<_, i64>(0)?,
                     "actor": r.get::<_, String>(1)?,
