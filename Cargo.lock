@@ -1629,7 +1629,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "rz-binary"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "flate2",
  "thiserror",
@@ -1638,7 +1638,7 @@ dependencies = [
 [[package]]
 name = "rz-client"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1665,7 +1665,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "tracing-subscriber",
  "url",
  "zeroize",
 ]
@@ -1673,7 +1672,7 @@ dependencies = [
 [[package]]
 name = "rz-control"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "libc",
  "mime_guess",
@@ -1689,7 +1688,7 @@ dependencies = [
 [[package]]
 name = "rz-noise"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -1704,7 +1703,7 @@ dependencies = [
 [[package]]
 name = "rz-proto"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "prost",
  "prost-build",
@@ -1713,7 +1712,7 @@ dependencies = [
 [[package]]
 name = "rz-signal"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "aes",
  "cbc",
@@ -1723,7 +1722,6 @@ dependencies = [
  "hkdf",
  "hmac",
  "prost",
- "rand 0.9.5",
  "rz-proto",
  "sha2",
  "subtle",
@@ -1735,7 +1733,7 @@ dependencies = [
 [[package]]
 name = "rz-store"
 version = "0.3.0"
-source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.0#fe3f4a6819406b615b092fa45ae6ba2bdb6f0d86"
+source = "git+https://github.com/fksegundo/pulso?tag=core-v0.3.1#57d311d7f8fe8ce99cbe9e41b45b73f71d7a783c"
 dependencies = [
  "getrandom 0.3.4",
  "libc",

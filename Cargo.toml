@@ -14,10 +14,10 @@ admin-ui = []
 [dependencies]
 # Core do Pulso, travado por tag. Para desenvolver junto com o checkout
 # local copie .cargo/config.toml.example para .cargo/config.toml.
-# core-v0.3.0 inclui hardening de segurança, grupos completos, usync check_numbers e FTS5.
-rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.0" }
-rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.0" }
-rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.0" }
+# core-v0.3.1 inclui hardening de segurança, grupos completos, usync check_numbers, FTS5 e build sem warnings.
+rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.1" }
+rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.1" }
+rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.1" }
 
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
