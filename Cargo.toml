@@ -12,12 +12,15 @@ default = ["admin-ui"]
 admin-ui = []
 
 [dependencies]
-# Core do Pulso, travado por tag. Para desenvolver junto com o checkout
-# local copie .cargo/config.toml.example para .cargo/config.toml.
-# core-v0.3.1 inclui hardening de segurança, grupos completos, usync check_numbers, FTS5 e build sem warnings.
-rz-client = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.1" }
-rz-store = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.1" }
-rz-control = { git = "https://github.com/fksegundo/pulso", tag = "core-v0.3.1" }
+# Core do Pulso. Neste ciclo de desenvolvimento conjunto (multi-conta +
+# Telegram) os crates vivem no checkout local de ../Rustzap — rz-hub e
+# rz-telegram ainda não existem em nenhuma tag upstream. Quando o core for
+# retaguado, voltar para git+tag como antes.
+rz-client = { path = "../Rustzap/crates/rz-client" }
+rz-store = { path = "../Rustzap/crates/rz-store" }
+rz-control = { path = "../Rustzap/crates/rz-control" }
+rz-hub = { path = "../Rustzap/crates/rz-hub" }
+rz-telegram = { path = "../Rustzap/crates/rz-telegram" }
 
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }

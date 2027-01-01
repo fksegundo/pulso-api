@@ -10,6 +10,16 @@ use crate::auth::Auth;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
+/// Grupos granulares (membros/convite/descrição) ainda são whatsapp-only —
+/// o telegram cobre criar/título/sair pelo backend unificado.
+fn wa_only(handle: &crate::instance::InstanceHandle, op: &str) -> ApiResult<rz_client::Client> {
+    handle.backend.as_whatsapp().cloned().ok_or_else(|| {
+        ApiError::unprocessable(format!(
+            "{op} em grupos telegram usa a API de canais — ainda não exposta"
+        ))
+    })
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct CreateGroup {
     /// Group title shown to all members.
@@ -36,16 +46,12 @@ pub async fn create(
 ) -> ApiResult<Json<Value>> {
     auth.require("groups:write")?;
     let handle = state.instance(&auth, &id)?;
-    let participants = body
-        .participants
-        .iter()
-        .map(|p| {
-            p.trim()
-                .parse()
-                .map_err(|_| ApiError::bad_request(format!("jid inválido: {p}")))
-        })
-        .collect::<ApiResult<Vec<rz_client::Jid>>>()?;
-    let gid = rz_client::create_group(&handle.client, &body.subject, &participants)
+    if body.participants.is_empty() {
+        return Err(ApiError::bad_request("informe ao menos um participante"));
+    }
+    let gid = handle
+        .backend
+        .create_group(&body.subject, &body.participants)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"group": gid})))
@@ -66,10 +72,11 @@ pub async fn members(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:read")?;
     let handle = state.instance(&auth, &id)?;
+    let client = wa_only(&handle, "listar membros")?;
     let group: rz_client::Jid = jid
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    let members = rz_client::group_members(&handle.client, &group)
+    let members = rz_client::group_members(&client, &group)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({
@@ -100,10 +107,9 @@ pub async fn subject(
 ) -> ApiResult<Json<Value>> {
     auth.require("groups:write")?;
     let handle = state.instance(&auth, &id)?;
-    let group: rz_client::Jid = jid
-        .parse()
-        .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    rz_client::set_group_subject(&handle.client, &group, &body.subject)
+    handle
+        .backend
+        .group_set_title(&jid, &body.subject)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"ok": true})))
@@ -149,6 +155,7 @@ pub async fn participants(
     let group: rz_client::Jid = jid
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
+    let client = wa_only(&handle, "gerenciar participantes")?;
     let list = body
         .participants
         .iter()
@@ -158,7 +165,7 @@ pub async fn participants(
                 .map_err(|_| ApiError::bad_request(format!("jid inválido: {p}")))
         })
         .collect::<ApiResult<Vec<rz_client::Jid>>>()?;
-    let results = rz_client::group_update_participants(&handle.client, &group, &list, &body.action)
+    let results = rz_client::group_update_participants(&client, &group, &list, &body.action)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     let out: Vec<Value> = results
@@ -186,7 +193,8 @@ pub async fn invite_code(
     let group: rz_client::Jid = jid
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    let code = rz_client::group_invite_code(&handle.client, &group)
+    let client = wa_only(&handle, "link de convite")?;
+    let code = rz_client::group_invite_code(&client, &group)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({
@@ -213,7 +221,8 @@ pub async fn revoke_invite(
     let group: rz_client::Jid = jid
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    let code = rz_client::group_revoke_invite(&handle.client, &group)
+    let client = wa_only(&handle, "link de convite")?;
+    let code = rz_client::group_revoke_invite(&client, &group)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({
@@ -240,7 +249,10 @@ pub async fn leave(
     let group: rz_client::Jid = jid
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    rz_client::group_leave(&handle.client, &group)
+    let _ = group;
+    handle
+        .backend
+        .group_leave(&jid)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"left": true})))
@@ -272,7 +284,7 @@ pub async fn description(
     let group: rz_client::Jid = jid
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    rz_client::group_set_description(&handle.client, &group, &body.description)
+    rz_client::group_set_description(&wa_only(&handle, "descrição")?, &group, &body.description)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"ok": true})))

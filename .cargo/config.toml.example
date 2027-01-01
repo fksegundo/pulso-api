@@ -5,3 +5,5 @@
 rz-client = { path = "../Rustzap/crates/rz-client" }
 rz-store = { path = "../Rustzap/crates/rz-store" }
 rz-control = { path = "../Rustzap/crates/rz-control" }
+rz-hub = { path = "../Rustzap/crates/rz-hub" }
+rz-telegram = { path = "../Rustzap/crates/rz-telegram" }
