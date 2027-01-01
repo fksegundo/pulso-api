@@ -5,7 +5,7 @@
 <h1 align="center">Pulso API</h1>
 
 <p align="center">
-  <strong>API HTTP multi-conta para WhatsApp em Rust & Axum.</strong><br/>
+  <strong>API HTTP multi-conta para WhatsApp + Telegram em Rust & Axum.</strong><br/>
   OAuth2 + API keys com escopo. Webhooks, SSE e OpenAPI 3.1.
 </p>
 
@@ -41,14 +41,17 @@
 
 ## Funcionalidades
 
-- **Multi-conta**: cada instância é totalmente isolada em `$PULSO_DATA_DIR/instances/<id>/` com seu próprio `session.db` (`flock` exclusivo — dois processos nunca compartilham o banco de uma conta).
+- **Multi-conta e multiplataforma**: cada instância é totalmente isolada em `$PULSO_DATA_DIR/instances/<id>/` com seu próprio `session.db` (`flock` exclusivo — dois processos nunca compartilham o banco de uma conta). Instâncias são tipadas `whatsapp` ou `telegram` — crie, autentique e opere as duas lado a lado.
 - **OAuth2 `client_credentials`**: JWT (HS256) com TTL configurável, escopos granulares (`admin`, `instances:read/write`, `messages:send/read`, `groups:write`, `events:subscribe`), restrição por instância e revogação em tempo real.
 - **API keys com escopo**: `pk_<id>.<secret>` via `X-API-Key` ou `Authorization: Bearer`, com expiração opcional — mesmo motor de autorização do JWT.
 - **Criptografia de ponta a ponta**: herda a implementação sans-IO do pulso (Noise, X3DH, Double Ratchet e Sender Keys de grupo). Chaves e conteúdo de mensagens nunca aparecem em logs.
-- **Mensagens**: texto, replies, mídia (base64 ou URL: imagem, vídeo, áudio, documento, sticker), reações, edição e revogação para todos.
+- **Autenticação Telegram**: fluxos completos de login por HTTP — refresh de QR, telefone + código, senha de nuvem 2FA (SRP) e token de bot (`POST /instances/{id}/auth/{qr,phone,code,password,bot}`). Exige `api_id`/`api_hash` por instância ou `PULSO_TG_API_ID`/`PULSO_TG_API_HASH` no servidor.
+- **Mensagens**: texto, replies, mídia (base64 ou URL: imagem, vídeo, áudio, documento, sticker), reações, edição e revogação para todos — as mesmas rotas nas duas plataformas.
+- **Encaminhamento entre instâncias**: `POST /instances/{id}/messages/forward` move texto e mídia entre instâncias — inclusive WhatsApp ↔ Telegram — validando `messages:read` na origem e `messages:send` no destino.
+- **Visões agregadas**: `GET /chats` e `GET /messages/search` atravessam todas as instâncias que a credencial pode ler, cada item marcado com `platform` e instância.
 - **Chats e histórico**: lista de conversas, histórico paginado, busca FTS5 e backfill sob demanda a partir do telefone.
 - **Grupos**: criação, listagem de membros e troca de assunto.
-- **Eventos em tempo real**: SSE por instância com filtros `chat`/`events`, além de webhooks assinados (HMAC-SHA256, retry com backoff exponencial).
+- **Eventos em tempo real**: SSE por instância com filtros `chat`/`events`, além de webhooks assinados (HMAC-SHA256, retry com backoff exponencial) — todo payload carrega a `platform` da instância.
 - **OpenAPI 3.1**: UI interativa Scalar em `/docs`, `/openapi.json` legível por máquina e flag `--dump-openapi` para CI.
 - **Painel admin opcional**: SPA leve embutida em `/ui` (montada somente com `PULSO_ADMIN_UI=true`) — instâncias com status e QR de pareamento ao vivo, gerenciamento de acessos, configuração de webhooks e trilha de auditoria.
 - **Auditoria**: toda mutação administrativa é registrada e consultável via `GET /admin/audit`.
@@ -63,7 +66,8 @@ cargo run --release
 Variáveis: `PULSO_BIND` (default `0.0.0.0:8080`), `PULSO_DATA_DIR` (`./data`),
 `PULSO_JWT_SECRET` (senão gera `data/jwt.key`), `PULSO_TOKEN_TTL_SECS` (900),
 `PULSO_ADMIN_UI` (`true` monta `/ui`), `PULSO_ADMIN_CLIENT_ID`,
-`PULSO_ADMIN_CLIENT_SECRET`.
+`PULSO_ADMIN_CLIENT_SECRET`, `PULSO_TG_API_ID` / `PULSO_TG_API_HASH` (credenciais de
+aplicativo Telegram do [my.telegram.org](https://my.telegram.org) — padrão do servidor para novas instâncias telegram).
 
 ```bash
 # 1. token admin
@@ -77,6 +81,12 @@ curl -X POST localhost:8080/instances -H "Authorization: Bearer $TOKEN" \
 # 3. QR de pareamento
 curl -s localhost:8080/instances/loja-1/qr -H "Authorization: Bearer $TOKEN" | jq -r .svg
 
+# instância telegram: plataforma + fluxo de auth
+curl -X POST localhost:8080/instances -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"id":"tg-bot","platform":"telegram","auto_connect":true}'
+curl -X POST localhost:8080/instances/tg-bot/auth/bot -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"bot_token":"123456:ABC-DEF..."}'
+
 # 4. enviar texto
 curl -X POST localhost:8080/instances/loja-1/messages/text \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -89,9 +99,9 @@ curl -X POST localhost:8080/instances/loja-1/messages/text \
 |---|---|
 | Auth | `POST /oauth/token`; `GET /docs`, `GET /openapi.json`, `GET /ui` |
 | Admin | `/admin/clients`, `/admin/api-keys`, `GET /admin/audit` |
-| Instâncias | `POST/GET /instances`, `GET/PATCH/DELETE /instances/{id}`, `GET {id}/qr`, `POST {id}/connect\|disconnect\|logout` |
-| Mensagens | `POST /instances/{id}/messages/{text,media,react,edit,revoke}`, `GET .../messages/search` |
-| Chats | `GET /instances/{id}/chats`, `GET {id}/chats/{jid}/messages`, `POST {id}/chats/{jid}/backfill` |
+| Instâncias | `POST/GET /instances`, `GET/PATCH/DELETE /instances/{id}`, `GET {id}/qr`, `POST {id}/connect\|disconnect\|logout`, `POST {id}/auth/{qr,phone,code,password,bot}` (Telegram) |
+| Mensagens | `POST /instances/{id}/messages/{text,media,react,edit,revoke,forward}`, `GET .../messages/search` |
+| Chats | `GET /instances/{id}/chats`, `GET {id}/chats/{jid}/messages`, `POST {id}/chats/{jid}/backfill`; agregadas `GET /chats`, `GET /messages/search` |
 | Grupos | `POST /instances/{id}/groups`, `GET {id}/groups/{jid}/members`, `PATCH {id}/groups/{jid}/subject` |
 | Eventos | `GET /instances/{id}/events` (SSE), `POST {id}/webhook/test` |
 
