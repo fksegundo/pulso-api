@@ -38,12 +38,20 @@ pub async fn check_numbers(
         return Err(ApiError::bad_request("informe entre 1 e 50 números"));
     }
     let handle = state.instance(&auth, &id)?;
-    let results = rz_client::check_numbers(&handle.client, &body.numbers)
+    let found = handle
+        .backend
+        .check_numbers(&body.numbers)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
-    let items: Vec<Value> = results
-        .into_iter()
-        .map(|r| json!({"query": r.query, "exists": r.exists, "jid": r.jid}))
+    let items: Vec<Value> = body
+        .numbers
+        .iter()
+        .map(|n| {
+            let hit = found
+                .iter()
+                .find(|f| f.contains(n.trim_start_matches('+')) || *f == n);
+            json!({"query": n, "exists": hit.is_some(), "jid": hit})
+        })
         .collect();
     Ok(Json(json!({"results": items})))
 }
@@ -66,11 +74,9 @@ pub async fn avatar(
 ) -> ApiResult<impl IntoResponse> {
     auth.require("messages:read")?;
     let handle = state.instance(&auth, &id)?;
-    let parsed: rz_client::Jid = jid
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    let path = rz_client::avatar::profile_picture(&handle.client, &parsed)
+    let path = handle
+        .backend
+        .download_avatar(&jid)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("contato sem foto de perfil"))?;
@@ -96,11 +102,16 @@ pub async fn subscribe_presence(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:read")?;
     let handle = state.instance(&auth, &id)?;
+    let Some(client) = handle.backend.as_whatsapp() else {
+        return Err(ApiError::unprocessable(
+            "presença granulada não existe no telegram",
+        ));
+    };
     let parsed: rz_client::Jid = jid
         .trim()
         .parse()
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    rz_client::subscribe_presence(&handle.client, &parsed)
+    rz_client::subscribe_presence(client, &parsed)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"subscribed": true})))

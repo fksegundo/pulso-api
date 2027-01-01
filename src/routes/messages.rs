@@ -1,5 +1,7 @@
 //! Envio de mensagens: texto, mídia, reação, edição e revogação.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::Json;
 use base64::Engine;
@@ -18,14 +20,27 @@ fn parse_jid(s: &str) -> ApiResult<Jid> {
         .map_err(|_| ApiError::bad_request(format!("jid inválido: {s}")))
 }
 
-fn upstream(e: rz_client::ClientError) -> ApiError {
+fn upstream(e: rz_hub::HubError) -> ApiError {
     match e {
-        rz_client::ClientError::NotConnected | rz_client::ClientError::SocketClosed => {
+        rz_hub::HubError::Disconnected => ApiError::conflict("instância não está conectada"),
+        rz_hub::HubError::WhatsApp(rz_client::ClientError::NotConnected)
+        | rz_hub::HubError::WhatsApp(rz_client::ClientError::SocketClosed) => {
             ApiError::conflict("instância não está conectada")
         }
-        rz_client::ClientError::NotPaired => ApiError::conflict("instância não está pareada"),
+        rz_hub::HubError::WhatsApp(rz_client::ClientError::NotPaired) => {
+            ApiError::conflict("instância não está pareada")
+        }
         other => ApiError::upstream(other.to_string()),
     }
+}
+
+/// Apenas whatsapp — erro 422 claro para instâncias telegram.
+fn wa_only(handle: &crate::instance::InstanceHandle, op: &str) -> ApiResult<rz_client::Client> {
+    handle
+        .backend
+        .as_whatsapp()
+        .cloned()
+        .ok_or_else(|| ApiError::unprocessable(format!("{op} não existe no telegram")))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -65,18 +80,16 @@ pub async fn send_text(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = parse_jid(&body.to)?;
+    // resolve identificadores amigáveis (telefone pelado, @username) para
+    // o identificador canônico da plataforma antes de enviar
+    let to = handle
+        .backend
+        .resolve_chat(&body.to)
+        .await
+        .unwrap_or_else(|_| body.to.clone());
     let result = match &body.reply_to {
-        Some(quoted) => {
-            let qsender = handle
-                .store
-                .message_by_id(quoted)
-                .ok()
-                .flatten()
-                .map_or_else(|| body.to.clone(), |m| m.sender);
-            rz_client::send_text_reply(&handle.client, &jid, &body.text, quoted, &qsender).await
-        }
-        None => rz_client::send_text(&handle.client, &jid, &body.text).await,
+        Some(quoted) => handle.backend.send_reply(&to, &body.text, quoted).await,
+        None => handle.backend.send_text(&to, &body.text).await,
     };
     let msg_id = result.map_err(upstream)?;
     Ok(Json(json!({"id": msg_id})))
@@ -195,27 +208,39 @@ pub async fn send_media(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = parse_jid(&body.to)?;
+    let to = handle
+        .backend
+        .resolve_chat(&body.to)
+        .await
+        .unwrap_or_else(|_| body.to.clone());
     let (data, mime) =
         resolve_media(&state.manager.http, &body, state.config.allow_private_urls).await?;
-    let cap = body.caption.as_deref();
-    let client = &handle.client;
-    let result = match body.kind.as_str() {
-        "image" => rz_client::send_image(client, &jid, &data, &mime, cap).await,
-        "video" => rz_client::send_video(client, &jid, &data, &mime, cap).await,
-        "audio" => rz_client::send_audio(client, &jid, &data, &mime, false).await,
-        "ptt" => rz_client::send_audio(client, &jid, &data, &mime, true).await,
-        "sticker" => rz_client::send_sticker(client, &jid, &data).await,
-        "document" => {
-            let name = body.filename.as_deref().unwrap_or("arquivo");
-            rz_client::send_document(client, &jid, &data, &mime, name, cap).await
-        }
+    use rz_hub::MediaKind as K;
+    let kind = match body.kind.as_str() {
+        "image" => K::Image,
+        "video" => K::Video,
+        "audio" => K::Audio,
+        "ptt" => K::Voice,
+        "sticker" => K::Sticker,
+        "document" => K::Document,
         other => {
             return Err(ApiError::bad_request(format!(
                 "kind inválido: {other} (image|video|audio|ptt|document|sticker)"
             )))
         }
     };
+    let filename = body.filename.as_deref().unwrap_or("arquivo");
+    let result = handle
+        .backend
+        .send_media(
+            &to,
+            kind,
+            &data,
+            body.caption.as_deref().unwrap_or(""),
+            &mime,
+            filename,
+        )
+        .await;
     let msg_id = result.map_err(upstream)?;
     Ok(Json(json!({"id": msg_id})))
 }
@@ -252,22 +277,13 @@ pub async fn react(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = parse_jid(&body.to)?;
-    let sender = match &body.target_sender {
-        Some(s) => parse_jid(s)?,
-        None => jid.clone(),
-    };
-    let msg_id = rz_client::send_reaction(
-        &handle.client,
-        &jid,
-        &body.msg_id,
-        &sender,
-        &body.emoji,
-        body.from_me.unwrap_or(true),
-    )
-    .await
-    .map_err(upstream)?;
-    Ok(Json(json!({"id": msg_id})))
+    let _ = (&body.target_sender, body.from_me); // o backend resolve o remetente pelo store
+    handle
+        .backend
+        .send_reaction(&body.to, &body.msg_id, &body.emoji)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -296,10 +312,12 @@ pub async fn edit(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = parse_jid(&body.to)?;
-    let msg_id = rz_client::send_edit(&handle.client, &jid, &body.msg_id, &body.text)
+    handle
+        .backend
+        .edit_message(&body.to, &body.msg_id, &body.text)
         .await
         .map_err(upstream)?;
+    let msg_id = body.msg_id.clone();
     Ok(Json(json!({"id": msg_id})))
 }
 
@@ -335,10 +353,12 @@ pub async fn revoke(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = parse_jid(&body.to)?;
-    let msg_id = rz_client::send_revoke(&handle.client, &jid, &body.msg_id, body.from_me)
+    handle
+        .backend
+        .delete_messages(&body.to, std::slice::from_ref(&body.msg_id), true)
         .await
         .map_err(upstream)?;
+    let msg_id = body.msg_id.clone();
     Ok(Json(json!({"id": msg_id})))
 }
 
@@ -368,10 +388,11 @@ pub async fn send_contact(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
+    let client = wa_only(&handle, "cartão de contato")?;
     let jid = parse_jid(&body.to)?;
-    let msg_id = rz_client::send_contact(&handle.client, &jid, &body.display_name, &body.phone)
+    let msg_id = rz_client::send_contact(&client, &jid, &body.display_name, &body.phone)
         .await
-        .map_err(upstream)?;
+        .map_err(|e| upstream(rz_hub::HubError::WhatsApp(e)))?;
     Ok(Json(json!({"id": msg_id})))
 }
 
@@ -402,7 +423,7 @@ pub async fn send_gif(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = parse_jid(&body.to)?;
+    let jid = body.to.clone();
     let media_req = SendMedia {
         to: body.to,
         kind: "video".into(),
@@ -418,7 +439,16 @@ pub async fn send_gif(
         state.config.allow_private_urls,
     )
     .await?;
-    let msg_id = rz_client::send_gif(&handle.client, &jid, &data, body.caption.as_deref())
+    let msg_id = handle
+        .backend
+        .send_media(
+            &jid.to_string(),
+            rz_hub::MediaKind::Gif,
+            &data,
+            body.caption.as_deref().unwrap_or(""),
+            "video/mp4",
+            "gif.mp4",
+        )
         .await
         .map_err(upstream)?;
     Ok(Json(json!({"id": msg_id})))
@@ -446,9 +476,10 @@ pub async fn post_text_status(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let msg_id = rz_client::post_text_status(&handle.client, &body.text)
+    let client = wa_only(&handle, "status/stories")?;
+    let msg_id = rz_client::post_text_status(&client, &body.text)
         .await
-        .map_err(upstream)?;
+        .map_err(|e| upstream(rz_hub::HubError::WhatsApp(e)))?;
     Ok(Json(json!({"id": msg_id})))
 }
 
@@ -491,9 +522,92 @@ pub async fn post_image_status(
         state.config.allow_private_urls,
     )
     .await?;
-    let msg_id =
-        rz_client::post_image_status(&handle.client, &data, &mime, body.caption.as_deref(), "")
-            .await
-            .map_err(upstream)?;
+    let client = wa_only(&handle, "status/stories")?;
+    let msg_id = rz_client::post_image_status(&client, &data, &mime, body.caption.as_deref(), "")
+        .await
+        .map_err(|e| upstream(rz_hub::HubError::WhatsApp(e)))?;
     Ok(Json(json!({"id": msg_id})))
+}
+
+// ----------------------------------------------------------------------
+// Encaminhamento cross-instance — inclusive WhatsApp ↔ Telegram.
+// ----------------------------------------------------------------------
+
+#[derive(Deserialize, ToSchema)]
+pub struct ForwardMessages {
+    /// Ids das mensagens na instância de origem (path `{id}`).
+    #[schema(example = json!(["3EB0A1B2C3D4E5F6"]))]
+    pub msg_ids: Vec<String>,
+    /// Instância de destino — omitida = mesma instância da origem.
+    #[schema(example = "telegram-bot")]
+    pub to_instance: Option<String>,
+    /// Chat de destino no formato da plataforma dele
+    /// (jid whatsapp `5511...@s.whatsapp.net` ou peer telegram `tg:user:123`).
+    #[schema(example = "5511999999999@s.whatsapp.net")]
+    pub to_chat: String,
+}
+
+#[utoipa::path(
+    post, path = "/instances/{id}/messages/forward", request_body = ForwardMessages,
+    summary = "Forward messages across instances",
+    description = "Re-sends messages from this instance into any chat of any instance — including across platforms (WhatsApp ↔ Telegram). Media is downloaded on-demand from the source account and re-uploaded by the destination account; there is no native cross-platform forward. Each message reports its own outcome — individual failures don't abort the batch.\n\
+\n\
+**Scopes:** `messages:read` **and** `messages:send`, with instance access to both source and destination.",
+    params(("id" = String, Path, description = "Source instance id")),
+    responses(
+        (status = 200, description = "Per-message forward outcomes"),
+        (status = 403, description = "Missing scope or instance access"),
+    ),
+    tag = "messages", security(("bearer" = ["messages:read", "messages:send"]), ("api_key" = []))
+)]
+pub async fn forward(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<ForwardMessages>,
+) -> ApiResult<Json<Value>> {
+    // a credencial precisa ler na origem E enviar no destino — os dois
+    // escopos são exigidos independentemente de ser a mesma instância
+    auth.require("messages:read")?;
+    auth.require("messages:send")?;
+    if body.msg_ids.is_empty() {
+        return Err(ApiError::bad_request("informe ao menos uma mensagem"));
+    }
+    if body.msg_ids.len() > 50 {
+        return Err(ApiError::bad_request("máximo de 50 mensagens por forward"));
+    }
+    let source = state.instance(&auth, &id)?;
+    let dest = match &body.to_instance {
+        Some(dest_id) if dest_id != &id => state.instance(&auth, dest_id)?,
+        _ => Arc::clone(&source),
+    };
+    // resolve o chat no formato da plataforma de destino (aceita @user do tg)
+    let to_chat = dest
+        .backend
+        .resolve_chat(&body.to_chat)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("chat de destino inválido: {e}")))?;
+    let mut outcomes = Vec::with_capacity(body.msg_ids.len());
+    for msg_id in &body.msg_ids {
+        let result =
+            rz_hub::forward_between(&source.backend, &dest.backend, msg_id, &to_chat).await;
+        outcomes.push(match result {
+            Ok(dest_id) => json!({
+                "source_msg_id": msg_id,
+                "dest_msg_id": dest_id,
+                "ok": true,
+            }),
+            Err(e) => json!({
+                "source_msg_id": msg_id,
+                "ok": false,
+                "error": e.to_string(),
+            }),
+        });
+    }
+    Ok(Json(json!({
+        "from_instance": id,
+        "to_instance": body.to_instance.as_deref().unwrap_or(&id),
+        "to_chat": to_chat,
+        "results": outcomes,
+    })))
 }

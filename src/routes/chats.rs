@@ -128,24 +128,37 @@ pub async fn backfill(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:read")?;
     let handle = state.instance(&auth, &id)?;
-    let msgs = handle
-        .store
-        .messages_for_chat(&jid, 40, None)
-        .map_err(store_err)?;
-    let oldest = msgs
-        .last()
-        .ok_or_else(|| ApiError::conflict("chat sem mensagem âncora para backfill"))?;
-    rz_client::history::request_history_on_demand(
-        &handle.client,
-        &jid,
-        &oldest.msg_id,
-        oldest.from_me,
-        oldest.ts,
-        50,
-    )
-    .await
-    .map_err(|e| ApiError::upstream(e.to_string()))?;
-    Ok(Json(json!({"requested": true})))
+    match handle.backend.as_whatsapp() {
+        Some(client) => {
+            let msgs = handle
+                .store
+                .messages_for_chat(&jid, 40, None)
+                .map_err(store_err)?;
+            let oldest = msgs
+                .last()
+                .ok_or_else(|| ApiError::conflict("chat sem mensagem âncora para backfill"))?;
+            rz_client::history::request_history_on_demand(
+                client,
+                &jid,
+                &oldest.msg_id,
+                oldest.from_me,
+                oldest.ts,
+                50,
+            )
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?;
+            Ok(Json(json!({"requested": true})))
+        }
+        None => {
+            // telegram pagina a nuvem diretamente — sem âncora nem telefone
+            let n = handle
+                .backend
+                .backfill(&jid, 50)
+                .await
+                .map_err(|e| ApiError::upstream(e.to_string()))?;
+            Ok(Json(json!({"requested": true, "imported": n})))
+        }
+    }
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -176,23 +189,11 @@ pub async fn mark_read(
         return Err(ApiError::bad_request("informe ao menos um msg_id"));
     }
     let handle = state.instance(&auth, &id)?;
-    let chat: rz_client::Jid = jid
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    let sender = body
-        .sender
-        .as_deref()
-        .map(|s| {
-            s.trim()
-                .parse::<rz_client::Jid>()
-                .map_err(|_| ApiError::bad_request(format!("sender inválido: {s}")))
-        })
-        .transpose()?;
-    rz_client::send_read_receipt(&handle.client, &chat, &body.ids, sender.as_ref())
+    handle
+        .backend
+        .mark_read(&jid, &body.ids)
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
-    let _ = handle.store.chat_set_unread(&jid, 0);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -224,11 +225,13 @@ pub async fn typing(
         ));
     }
     let handle = state.instance(&auth, &id)?;
-    let chat: rz_client::Jid = jid
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::bad_request(format!("jid inválido: {jid}")))?;
-    rz_client::send_typing_state(&handle.client, &chat, &body.state)
+    if body.state == "paused" {
+        // paused é a ausência de indicador — ambas as plataformas expiram sozinhas
+        return Ok(Json(json!({"ok": true})));
+    }
+    handle
+        .backend
+        .set_typing(&jid, body.state == "recording")
         .await
         .map_err(|e| ApiError::upstream(e.to_string()))?;
     Ok(Json(json!({"ok": true})))
@@ -262,14 +265,10 @@ pub async fn download_media(
         .ok_or_else(|| ApiError::not_found("mensagem sem mídia baixada"))?;
     let canonical = std::fs::canonicalize(&path_str)
         .map_err(|_| ApiError::not_found("arquivo de mídia não encontrado em disco"))?;
-    let allowed_a = std::fs::canonicalize(rz_client::media_dir()).ok();
-    let allowed_b = std::fs::canonicalize(handle.dir.join("media")).ok();
-    let inside = allowed_a
+    let allowed = std::fs::canonicalize(handle.dir.join("media")).ok();
+    let inside = allowed
         .as_ref()
-        .is_some_and(|base| canonical.starts_with(base))
-        || allowed_b
-            .as_ref()
-            .is_some_and(|base| canonical.starts_with(base));
+        .is_some_and(|base| canonical.starts_with(base));
     if !inside {
         return Err(ApiError::not_found("arquivo de mídia indisponível"));
     }
@@ -281,4 +280,105 @@ pub async fn download_media(
         .first_raw()
         .unwrap_or("application/octet-stream");
     Ok(([(axum::http::header::CONTENT_TYPE, mime)], bytes))
+}
+
+// ----------------------------------------------------------------------
+// Visão unificada multi-instância — agrega conversas e busca de todas as
+// instâncias que a credencial enxerga, marcando plataforma e origem.
+// ----------------------------------------------------------------------
+
+/// Ids das instâncias visíveis para a credencial (admin vê todas).
+fn visible_instances(state: &AppState, auth: &Auth) -> ApiResult<Vec<crate::db::InstanceRow>> {
+    let rows = state.db.list_instances()?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| {
+            auth.grant.scopes.iter().any(|s| s == "admin")
+                || auth.grant.instances.iter().any(|i| i == "*" || i == &r.id)
+        })
+        .collect())
+}
+
+#[utoipa::path(
+    get, path = "/chats",
+    summary = "List chats across all instances",
+    description = "Unified inbox: merges the conversation lists of every instance the credential can access — WhatsApp and Telegram side by side. Each entry carries `instance` and `platform` so clients can route follow-up calls to the right instance. **Scope:** `messages:read`.",
+    responses((status = 200, description = "Chats merged across instances, most recent first")),
+    tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
+)]
+pub async fn list_all(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<Value>> {
+    auth.require("messages:read")?;
+    let mut all: Vec<Value> = Vec::new();
+    for row in visible_instances(&state, &auth)? {
+        let Ok(handle) = state.manager.ensure(&row) else {
+            continue; // instância com flock em outro processo não derruba a listagem
+        };
+        let Ok(chats) = handle.store.list_chats() else {
+            continue;
+        };
+        for chat in chats {
+            let mut v = serde_json::to_value(&chat).unwrap_or(Value::Null);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("instance".into(), json!(row.id));
+                obj.insert("platform".into(), json!(row.platform));
+                if let Some(label) = &row.label {
+                    obj.insert("instance_label".into(), json!(label));
+                }
+            }
+            all.push(v);
+        }
+    }
+    // mais recentes primeiro — pin só ordena dentro de cada instância
+    all.sort_by_key(|c| std::cmp::Reverse(c.get("last_ts").and_then(|t| t.as_i64()).unwrap_or(0)));
+    Ok(Json(json!({"chats": all})))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct GlobalSearchQuery {
+    /// FTS5 query text.
+    pub q: String,
+    /// Max results per instance (default 20, max 100).
+    pub limit: Option<u32>,
+}
+
+#[utoipa::path(
+    get, path = "/messages/search", params(GlobalSearchQuery),
+    summary = "Search messages across all instances",
+    description = "Full-text search aggregated over every instance the credential can access. Results carry `instance` and `platform` for routing. **Scope:** `messages:read`.",
+    responses((status = 200, description = "Matching messages across instances")),
+    tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
+)]
+pub async fn search_all(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(q): Query<GlobalSearchQuery>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:read")?;
+    let limit = q.limit.unwrap_or(20).min(100);
+    let mut all: Vec<Value> = Vec::new();
+    for row in visible_instances(&state, &auth)? {
+        let Ok(handle) = state.manager.ensure(&row) else {
+            continue;
+        };
+        let msgs = match handle.store.search_messages(&q.q, limit) {
+            Ok(m) => m,
+            Err(e) => {
+                // consulta inválida deve falhar cedo em vez de esvaziar o agregado
+                if e.to_string().contains("fts5:") || e.to_string().contains("MATCH") {
+                    return Err(ApiError::bad_request("consulta de busca inválida"));
+                }
+                continue;
+            }
+        };
+        for msg in msgs {
+            let mut v = serde_json::to_value(&msg).unwrap_or(Value::Null);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("instance".into(), json!(row.id));
+                obj.insert("platform".into(), json!(row.platform));
+            }
+            all.push(v);
+        }
+    }
+    all.sort_by_key(|m| std::cmp::Reverse(m.get("ts").and_then(|t| t.as_i64()).unwrap_or(0)));
+    Ok(Json(json!({"messages": all})))
 }
