@@ -22,6 +22,8 @@ fn test_state(admin_ui: bool) -> (AppState, tempfile::TempDir) {
         cors_origins: Vec::new(),
         allow_private_urls: true,
         log_json: false,
+        tg_api_id: None,
+        tg_api_hash: None,
     };
     let db = Db::open(&dir.path().join("auth.db")).expect("auth.db");
     bootstrap_admin(&db, Some("admin"), Some("s3cr3t-test-1234")).expect("bootstrap");
@@ -787,4 +789,517 @@ async fn patch_credenciais_readyz_metrics_e_dlq() {
     .await;
     assert_eq!(st, 200);
     assert!(deliv["deliveries"].is_array());
+}
+
+#[tokio::test]
+async fn instancia_telegram_ciclo_de_vida() {
+    let (state, dir) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    // telegram sem credenciais (nem na criação nem no servidor) -> 400
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "tg-1", "platform": "telegram", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 400, "{j}");
+
+    // plataforma inválida -> 400
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "zz", "platform": "signal", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // com credenciais próprias -> cria e reporta plataforma/label
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({
+                "id": "tg-1", "platform": "telegram", "label": "Bot suporte",
+                "tg_api_id": 12345, "tg_api_hash": "hash-de-teste",
+                "auto_connect": false,
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["platform"], "telegram");
+    assert_eq!(j["label"], "Bot suporte");
+    assert!(
+        dir.path().join("instances/tg-1/session.db").exists(),
+        "session.db da instância telegram não foi criado"
+    );
+
+    // rotas de auth telegram existem e rejeitam em instância whatsapp
+    let (st, j) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "wa-1", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["platform"], "whatsapp");
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/wa-1/auth/phone",
+            Some(json!({"phone": "+5511999999999"})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 400, "auth telegram em instância whatsapp devia ser 400");
+
+    // listagem mostra as duas plataformas
+    let (st, j) = call(&app, req("GET", "/instances", None, Some(&admin))).await;
+    assert_eq!(st, 200);
+    let plats: Vec<&str> = j
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["platform"].as_str())
+        .collect();
+    assert!(
+        plats.contains(&"whatsapp") && plats.contains(&"telegram"),
+        "{plats:?}"
+    );
+}
+
+#[tokio::test]
+async fn forward_valida_escopos_e_payload() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    for id in ["orig", "dest"] {
+        let (st, j) = call(
+            &app,
+            req(
+                "POST",
+                "/instances",
+                Some(json!({"id": id, "auto_connect": false})),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{j}");
+    }
+
+    // payload vazio -> 400
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/orig/messages/forward",
+            Some(json!({"msg_ids": [], "to_chat": "5511999999999"})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // destino inexistente -> 404
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/orig/messages/forward",
+            Some(json!({"msg_ids": ["X"], "to_instance": "naoexiste", "to_chat": "5511999999999"})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // credencial só com messages:send não encaminha — exige read+send
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/clients",
+            Some(json!({
+                "name": "so-send", "client_id": "so-send", "client_secret": "segredo-forte-123",
+                "scopes": ["messages:send"], "instances": ["orig", "dest"],
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert!(st == 200 || st == 201);
+    let limited = token_for(&state, &app, "so-send", "segredo-forte-123").await;
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/orig/messages/forward",
+            Some(json!({"msg_ids": ["X"], "to_chat": "5511999999999"})),
+            Some(&limited),
+        ),
+    )
+    .await;
+    assert_eq!(st, 403, "sem messages:read devia ser 403");
+
+    // sem acesso à instância de destino -> 403 mesmo com escopos
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/clients",
+            Some(json!({
+                "name": "sem-dest", "client_id": "sem-dest", "client_secret": "segredo-forte-123",
+                "scopes": ["messages:send", "messages:read"], "instances": ["orig"],
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert!(st == 200 || st == 201);
+    let limited = token_for(&state, &app, "sem-dest", "segredo-forte-123").await;
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/orig/messages/forward",
+            Some(json!({"msg_ids": ["X"], "to_instance": "dest", "to_chat": "5511999999999"})),
+            Some(&limited),
+        ),
+    )
+    .await;
+    assert_eq!(st, 403, "sem acesso à instância destino devia ser 403");
+}
+
+#[tokio::test]
+async fn rotas_unificadas_agregam_instancias() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    for id in ["uni-1", "uni-2"] {
+        let (st, _) = call(
+            &app,
+            req(
+                "POST",
+                "/instances",
+                Some(json!({"id": id, "auto_connect": false})),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+    }
+
+    // /chats agrega as duas instâncias (vazias, mas shape correto)
+    let (st, j) = call(&app, req("GET", "/chats", None, Some(&admin))).await;
+    assert_eq!(st, 200, "{j}");
+    assert!(j["chats"].is_array());
+
+    // busca global exige query válida
+    let (st, j) = call(
+        &app,
+        req("GET", "/messages/search?q=teste", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert!(j["messages"].is_array());
+
+    // credencial restrita a uma instância não vê a outra no agregado
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/admin/clients",
+            Some(json!({
+                "name": "uni-ltd", "client_id": "uni-ltd", "client_secret": "segredo-forte-123",
+                "scopes": ["messages:read"], "instances": ["uni-1"],
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert!(st == 200 || st == 201);
+    let limited = token_for(&state, &app, "uni-ltd", "segredo-forte-123").await;
+    let (st, _) = call(&app, req("GET", "/chats", None, Some(&limited))).await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn pin_mute_read_only_galeria_e_filtro_multi_provider() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    // cria uma instância whatsapp e uma telegram
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({"id": "wa-mp", "platform": "whatsapp", "auto_connect": false})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances",
+            Some(json!({
+                "id": "tg-mp", "platform": "telegram",
+                "tg_api_id": 12345, "tg_api_hash": "hash-teste",
+                "auto_connect": false,
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let wa_handle = state.manager.get("wa-mp").unwrap();
+    let tg_handle = state.manager.get("tg-mp").unwrap();
+
+    // semeia conversa comum, canal read_only e mídia no whatsapp
+    wa_handle
+        .store
+        .upsert_chat("5511999999999@s.whatsapp.net", Some("Contato WA"), 100)
+        .unwrap();
+    wa_handle
+        .store
+        .upsert_chat("12345@newsletter", Some("Canal RO"), 200)
+        .unwrap();
+    wa_handle
+        .store
+        .set_chat_read_only("12345@newsletter", true)
+        .unwrap();
+    wa_handle
+        .store
+        .insert_message(&rz_store::StoredMessage {
+            chat_jid: "5511999999999@s.whatsapp.net".into(),
+            msg_id: "img1".into(),
+            sender: "5511999999999@s.whatsapp.net".into(),
+            ts: 150,
+            from_me: false,
+            kind: "image".into(),
+            body: Some("banner promo".into()),
+            raw: None,
+            media_path: None,
+            status: "received".into(),
+            quoted_id: None,
+            quoted_body: None,
+            reactions: None,
+        })
+        .unwrap();
+
+    // semeia conversa e menção no telegram
+    tg_handle
+        .store
+        .upsert_chat("tg:user:42", Some("Contato TG"), 300)
+        .unwrap();
+    tg_handle
+        .store
+        .insert_message(&rz_store::StoredMessage {
+            chat_jid: "tg:user:42".into(),
+            msg_id: "1".into(),
+            sender: "tg:user:42".into(),
+            ts: 300,
+            from_me: false,
+            kind: "text".into(),
+            body: Some("oi @alguem".into()),
+            raw: None,
+            media_path: None,
+            status: "received".into(),
+            quoted_id: None,
+            quoted_body: None,
+            reactions: None,
+        })
+        .unwrap();
+    tg_handle
+        .store
+        .kv_set("tg:mentions:tg:user:42:1", br#"[[3,7,"tg:user:99"]]"#)
+        .unwrap();
+
+    // PATCH pin e mute
+    let (st, j) = call(
+        &app,
+        req(
+            "PATCH",
+            "/instances/wa-mp/chats/5511999999999@s.whatsapp.net/pin",
+            Some(json!({"pinned": true})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["pinned"], true);
+
+    let (st, j) = call(
+        &app,
+        req(
+            "PATCH",
+            "/instances/wa-mp/chats/5511999999999@s.whatsapp.net/mute",
+            Some(json!({"mute_until": 9999999999i64})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+
+    // GET /instances/{id}/chats retorna pinned, mute_until e read_only
+    let (st, j) = call(
+        &app,
+        req("GET", "/instances/wa-mp/chats", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let wa_chats = j["chats"].as_array().unwrap();
+    assert_eq!(wa_chats[0]["jid"], "5511999999999@s.whatsapp.net");
+    assert_eq!(wa_chats[0]["pinned"], true);
+    assert_eq!(wa_chats[0]["mute_until"], 9999999999i64);
+    assert_eq!(wa_chats[0]["read_only"], false);
+    assert_eq!(wa_chats[1]["jid"], "12345@newsletter");
+    assert_eq!(wa_chats[1]["read_only"], true);
+
+    // GET /chats?platform=telegram filtra apenas telegram
+    let (st, j) = call(
+        &app,
+        req("GET", "/chats?platform=telegram", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let tg_chats = j["chats"].as_array().unwrap();
+    assert_eq!(tg_chats.len(), 1);
+    assert_eq!(tg_chats[0]["platform"], "telegram");
+
+    // GET /chats global coloca pinned primeiro
+    let (st, j) = call(&app, req("GET", "/chats", None, Some(&admin))).await;
+    assert_eq!(st, 200);
+    let all_chats = j["chats"].as_array().unwrap();
+    assert_eq!(all_chats[0]["jid"], "5511999999999@s.whatsapp.net");
+    assert_eq!(all_chats[0]["pinned"], true);
+
+    // GET /instances/{id}/chats/{jid}/messages expõe mentions do telegram
+    let (st, j) = call(
+        &app,
+        req(
+            "GET",
+            "/instances/tg-mp/chats/tg:user:42/messages",
+            None,
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(j["messages"][0]["mentions"], json!(["tg:user:99"]));
+
+    // GET /instances/{id}/chats/{jid}/media filtra por kind
+    let (st, j) = call(
+        &app,
+        req(
+            "GET",
+            "/instances/wa-mp/chats/5511999999999@s.whatsapp.net/media?kind=image",
+            None,
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(j["media"].as_array().unwrap().len(), 1);
+    let (st, j) = call(
+        &app,
+        req(
+            "GET",
+            "/instances/wa-mp/chats/5511999999999@s.whatsapp.net/media?kind=video",
+            None,
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(j["media"].as_array().unwrap().len(), 0);
+
+    // envio para canal read_only retorna 422
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/wa-mp/messages/text",
+            Some(json!({"to": "12345@newsletter", "text": "bloqueado"})),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 422, "envio em canal read_only deve retornar 422");
+
+    // forward para canal read_only retorna 422
+    let (st, _) = call(
+        &app,
+        req(
+            "POST",
+            "/instances/tg-mp/messages/forward",
+            Some(json!({
+                "msg_ids": ["1"],
+                "from_chat": "tg:user:42",
+                "to_instance": "wa-mp",
+                "to_chat": "12345@newsletter",
+            })),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(st, 422, "forward para canal read_only deve retornar 422");
+}
+
+#[tokio::test]
+async fn sse_global_exige_escopo_e_valida_plataforma() {
+    let (state, _d) = test_state(false);
+    let app = build_router(state.clone());
+    let admin = token_for(&state, &app, "admin", "s3cr3t-test-1234").await;
+
+    // sem credencial -> 401
+    let (st, _) = call(&app, req("GET", "/events", None, None)).await;
+    assert_eq!(st, 401);
+
+    // platform inválida -> 400
+    let (st, _) = call(
+        &app,
+        req("GET", "/events?platform=signal", None, Some(&admin)),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // com credencial admin e plataforma válida -> 200 text/event-stream
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/events?platform=whatsapp", None, Some(&admin)))
+        .await
+        .expect("sse resp");
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "content-type: {ct}");
 }

@@ -30,6 +30,8 @@ impl AppState {
             config.data_dir.clone(),
             Arc::clone(&db),
             config.allow_private_urls,
+            config.tg_api_id,
+            config.tg_api_hash.clone(),
         );
         Self {
             config: Arc::new(config),
@@ -128,7 +130,10 @@ pub fn build_router(state: AppState) -> Router {
             patch(a::update_api_key).delete(a::revoke_api_key),
         )
         .route("/admin/audit", get(a::audit))
-        // instâncias
+        // instâncias e visões unificadas multi-conta / multi-provider
+        .route("/chats", get(chats::list_all))
+        .route("/messages/search", get(chats::search_all))
+        .route("/events", get(events::sse_all))
         .route("/instances", post(instances::create).get(instances::list))
         .route(
             "/instances/{id}",
@@ -140,6 +145,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/instances/{id}/connect", post(instances::connect))
         .route("/instances/{id}/disconnect", post(instances::disconnect))
         .route("/instances/{id}/logout", post(instances::logout))
+        .route("/instances/{id}/auth/qr", post(instances::tg_auth_qr))
+        .route("/instances/{id}/auth/phone", post(instances::tg_auth_phone))
+        .route("/instances/{id}/auth/code", post(instances::tg_auth_code))
+        .route(
+            "/instances/{id}/auth/password",
+            post(instances::tg_auth_password),
+        )
+        .route("/instances/{id}/auth/bot", post(instances::tg_auth_bot))
         // mensagens
         .route("/instances/{id}/messages/text", post(messages::send_text))
         .route(
@@ -149,6 +162,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/instances/{id}/messages/react", post(messages::react))
         .route("/instances/{id}/messages/edit", post(messages::edit))
         .route("/instances/{id}/messages/revoke", post(messages::revoke))
+        .route("/instances/{id}/messages/forward", post(messages::forward))
         .route(
             "/instances/{id}/messages/contact",
             post(messages::send_contact),
@@ -179,6 +193,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/instances/{id}/chats/{jid}/read", post(chats::mark_read))
         .route("/instances/{id}/chats/{jid}/typing", post(chats::typing))
+        .route("/instances/{id}/chats/{jid}/pin", patch(chats::set_pin))
+        .route("/instances/{id}/chats/{jid}/mute", patch(chats::set_mute))
+        .route("/instances/{id}/chats/{jid}/media", get(chats::chat_media))
         // contatos
         .route(
             "/instances/{id}/contacts/check",

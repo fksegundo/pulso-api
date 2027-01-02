@@ -6,7 +6,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -37,6 +38,10 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'whatsapp',
+    label TEXT,
+    tg_api_id INTEGER,
+    tg_api_hash TEXT,
     webhook_url TEXT,
     webhook_secret TEXT,
     events TEXT NOT NULL DEFAULT '[]',
@@ -99,10 +104,8 @@ fn argon() -> Argon2<'static> {
 }
 
 pub fn hash_secret(secret: &str) -> ApiResult<String> {
-    let salt = SaltString::encode_b64(&random_bytes::<16>()?)
-        .map_err(|e| ApiError::internal(format!("salt: {e}")))?;
     argon()
-        .hash_password(secret.as_bytes(), &salt)
+        .hash_password(secret.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| ApiError::internal(format!("argon2: {e}")))
 }
@@ -135,6 +138,13 @@ pub struct GrantInfo {
 #[derive(Clone, Debug, Serialize)]
 pub struct InstanceRow {
     pub id: String,
+    /// `whatsapp` ou `telegram` — define o backend instanciado.
+    pub platform: String,
+    pub label: Option<String>,
+    #[serde(skip)]
+    pub tg_api_id: Option<i32>,
+    #[serde(skip)]
+    pub tg_api_hash: Option<String>,
     pub webhook_url: Option<String>,
     #[serde(skip)]
     pub webhook_secret: Option<String>,
@@ -149,6 +159,33 @@ fn json_vec(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
 
+/// Adiciona as colunas multi-plataforma a bancos criados antes delas.
+/// Idempotente: checa `pragma table_info` — ALTER TABLE não tem IF NOT EXISTS.
+fn migrate_instances(conn: &Connection) -> ApiResult<()> {
+    let mut st = conn.prepare("SELECT name FROM pragma_table_info('instances')")?;
+    let cols: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for (col, ddl) in [
+        (
+            "platform",
+            "ALTER TABLE instances ADD COLUMN platform TEXT NOT NULL DEFAULT 'whatsapp'",
+        ),
+        ("label", "ALTER TABLE instances ADD COLUMN label TEXT"),
+        (
+            "tg_api_id",
+            "ALTER TABLE instances ADD COLUMN tg_api_id INTEGER",
+        ),
+        (
+            "tg_api_hash",
+            "ALTER TABLE instances ADD COLUMN tg_api_hash TEXT",
+        ),
+    ] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
+}
+
 fn to_json(v: &[String]) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
 }
@@ -158,6 +195,7 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate_instances(&conn)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -179,6 +217,7 @@ impl Db {
     pub fn open_memory() -> ApiResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate_instances(&conn)?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -386,9 +425,13 @@ impl Db {
 
     pub fn insert_instance(&self, row: &InstanceRow) -> ApiResult<()> {
         let res = self.conn().execute(
-            "INSERT INTO instances (id,webhook_url,webhook_secret,events,auto_connect,created_at) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO instances (id,platform,label,tg_api_id,tg_api_hash,webhook_url,webhook_secret,events,auto_connect,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
             params![
                 row.id,
+                row.platform,
+                row.label,
+                row.tg_api_id,
+                row.tg_api_hash,
                 row.webhook_url,
                 row.webhook_secret,
                 to_json(&row.events),
@@ -413,19 +456,28 @@ impl Db {
     fn map_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRow> {
         Ok(InstanceRow {
             id: r.get(0)?,
-            webhook_url: r.get(1)?,
-            webhook_secret: r.get(2)?,
-            events: json_vec(&r.get::<_, String>(3)?),
-            auto_connect: r.get::<_, i64>(4)? != 0,
-            created_at: r.get(5)?,
+            platform: r.get(1)?,
+            label: r.get(2)?,
+            tg_api_id: r.get(3)?,
+            tg_api_hash: r.get(4)?,
+            webhook_url: r.get(5)?,
+            webhook_secret: r.get(6)?,
+            events: json_vec(&r.get::<_, String>(7)?),
+            auto_connect: r.get::<_, i64>(8)? != 0,
+            created_at: r.get(9)?,
         })
     }
 
+    /// Colunas do SELECT de instâncias — única fonte da ordem de `map_instance`.
+    const INSTANCE_COLS: &str =
+        "id,platform,label,tg_api_id,tg_api_hash,webhook_url,webhook_secret,events,auto_connect,created_at";
+
     pub fn list_instances(&self) -> ApiResult<Vec<InstanceRow>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT id,webhook_url,webhook_secret,events,auto_connect,created_at FROM instances ORDER BY created_at",
-        )?;
+        let mut st = conn.prepare(&format!(
+            "SELECT {} FROM instances ORDER BY created_at",
+            Self::INSTANCE_COLS
+        ))?;
         let rows = st
             .query_map([], Self::map_instance)?
             .collect::<Result<_, _>>()?;
@@ -436,7 +488,7 @@ impl Db {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id,webhook_url,webhook_secret,events,auto_connect,created_at FROM instances WHERE id=?",
+                &format!("SELECT {} FROM instances WHERE id=?", Self::INSTANCE_COLS),
                 [id],
                 Self::map_instance,
             )
@@ -445,8 +497,8 @@ impl Db {
 
     pub fn update_instance(&self, row: &InstanceRow) -> ApiResult<()> {
         self.conn().execute(
-            "UPDATE instances SET webhook_url=?,webhook_secret=?,events=?,auto_connect=? WHERE id=?",
-            params![row.webhook_url, row.webhook_secret, to_json(&row.events), row.auto_connect, row.id],
+            "UPDATE instances SET webhook_url=?,webhook_secret=?,events=?,auto_connect=?,label=? WHERE id=?",
+            params![row.webhook_url, row.webhook_secret, to_json(&row.events), row.auto_connect, row.label, row.id],
         )?;
         Ok(())
     }

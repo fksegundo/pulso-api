@@ -116,8 +116,18 @@
     <h2 data-i18n="new_instance">New instance</h2>
     <div class="row">
       <input id="ni_id" data-i18n-ph="ni_id_ph" placeholder="id (optional, [a-z0-9_-])" style="flex:1">
+      <input id="ni_label" data-i18n-ph="ni_label_ph" placeholder="label (optional)" style="flex:1">
+      <select id="ni_platform" onchange="document.getElementById('ni_tg').style.display=this.value==='telegram'?'flex':'none'">
+        <option value="whatsapp">WhatsApp</option>
+        <option value="telegram">Telegram</option>
+      </select>
       <input id="ni_wh" data-i18n-ph="ni_wh_ph" placeholder="webhook url (optional)" style="flex:2">
       <button class="btn primary" onclick="createInstance()" data-i18n="create">Create</button>
+    </div>
+    <div class="row" id="ni_tg" style="display:none">
+      <input id="ni_tg_id" placeholder="telegram api_id (optional)" style="flex:1" inputmode="numeric">
+      <input id="ni_tg_hash" placeholder="telegram api_hash (optional)" style="flex:2">
+      <span class="muted" data-i18n="tg_creds_hint" style="align-self:center">empty = server default</span>
     </div>
     <label class="muted"><input type="checkbox" id="ni_auto" checked> <span data-i18n="auto_connect">connect automatically</span></label>
   </div>
@@ -177,7 +187,10 @@ const STR = {
     dest_prompt: 'Destination (number or JID):', text_prompt: 'Text:', sent: id => `sent: ${id}`,
     delivered: s => `delivered (HTTP ${s})`, failed: e => `failed: ${e}`,
     once: 'shown only once', secret_label: 'client_id / client_secret', unauthorized: 'unauthorized',
-    login_failed: 'sign-in failed',
+    login_failed: 'sign-in failed', ni_label_ph: 'label (optional)', tg_creds_hint: 'empty = server default',
+    tg_phone_ph: '+5511… phone', tg_send_code: 'send code', tg_code_ph: 'code', tg_submit_code: 'submit',
+    tg_pass_ph: '2FA password', tg_submit_pass: 'sign in', tg_bot_ph: 'bot token', tg_login_bot: 'bot login',
+    tg_qr_login: 'QR login', tg_authorized: 'authorized!',
   },
   pt: {
     login_title: 'Entrar — pulso-api', signin: 'Entrar', instances: 'Instâncias', access: 'Acessos',
@@ -196,7 +209,10 @@ const STR = {
     dest_prompt: 'Destino (número ou JID):', text_prompt: 'Texto:', sent: id => `enviado: ${id}`,
     delivered: s => `entregue (HTTP ${s})`, failed: e => `falhou: ${e}`,
     once: 'mostrado uma única vez', secret_label: 'client_id / client_secret', unauthorized: 'não autorizado',
-    login_failed: 'falha no login',
+    login_failed: 'falha no login', ni_label_ph: 'rótulo (opcional)', tg_creds_hint: 'vazio = padrão do servidor',
+    tg_phone_ph: '+5511… telefone', tg_send_code: 'enviar código', tg_code_ph: 'código', tg_submit_code: 'enviar',
+    tg_pass_ph: 'senha 2FA', tg_submit_pass: 'entrar', tg_bot_ph: 'token do bot', tg_login_bot: 'login bot',
+    tg_qr_login: 'login por QR', tg_authorized: 'autorizado!',
   },
 };
 let lang = 'en';
@@ -270,10 +286,64 @@ async function createInstance() {
   const body = { auto_connect: document.getElementById('ni_auto').checked };
   const id = document.getElementById('ni_id').value.trim();
   const wh = document.getElementById('ni_wh').value.trim();
+  const label = document.getElementById('ni_label').value.trim();
+  const platform = document.getElementById('ni_platform').value;
   if (id) body.id = id;
   if (wh) body.webhook_url = wh;
+  if (label) body.label = label;
+  body.platform = platform;
+  if (platform === 'telegram') {
+    const apiId = document.getElementById('ni_tg_id').value.trim();
+    const apiHash = document.getElementById('ni_tg_hash').value.trim();
+    if (apiId) body.tg_api_id = parseInt(apiId, 10);
+    if (apiHash) body.tg_api_hash = apiHash;
+  }
   await api('/instances', {method:'POST', body: JSON.stringify(body)});
   refreshInstances();
+}
+
+// login telegram inline — cada etapa avança o estado da instância
+async function tgAuth(id, step) {
+  const bodies = {
+    phone: () => ({ phone: document.getElementById('tg_phone_'+id).value.trim() }),
+    code: () => ({ code: document.getElementById('tg_code_'+id).value.trim() }),
+    password: () => ({ password: document.getElementById('tg_pass_'+id).value }),
+    bot: () => ({ bot_token: document.getElementById('tg_bot_'+id).value.trim() }),
+  };
+  try {
+    const r = await api(`/instances/${id}/auth/${step}`, {method:'POST', body: JSON.stringify(bodies[step]())});
+    if (r.status === 'authorized') alert(t('tg_authorized'));
+    setTimeout(refreshInstances, 400);
+  } catch(e) { alert(e.message); }
+}
+async function tgQrStart(id) {
+  await api(`/instances/${id}/auth/qr`, {method:'POST'});
+  setTimeout(() => { showQr(id); refreshInstances(); }, 400);
+}
+
+// formulário de auth conforme o estado telegram da instância
+function tgAuthForm(i) {
+  if (i.platform !== 'telegram') return '';
+  const st = i.state;
+  const paired = i.paired;
+  if (paired) return '';
+  let inner = '';
+  if (st === 'tg_awaiting_code' || st === 'tg_awaiting_phone' || st === 'disconnected' || st === 'connecting') {
+    inner += `<input id="tg_phone_${i.id}" placeholder="${t('tg_phone_ph')}" style="width:170px">
+      <button class="btn sm" onclick="tgAuth('${i.id}','phone')">${t('tg_send_code')}</button>`;
+  }
+  if (st === 'tg_awaiting_code') {
+    inner += `<input id="tg_code_${i.id}" placeholder="${t('tg_code_ph')}" style="width:110px" inputmode="numeric">
+      <button class="btn sm" onclick="tgAuth('${i.id}','code')">${t('tg_submit_code')}</button>`;
+  }
+  if (st === 'tg_awaiting_password') {
+    inner += `<input id="tg_pass_${i.id}" type="password" placeholder="${t('tg_pass_ph')}" style="width:150px">
+      <button class="btn sm" onclick="tgAuth('${i.id}','password')">${t('tg_submit_pass')}</button>`;
+  }
+  inner += `<input id="tg_bot_${i.id}" placeholder="${t('tg_bot_ph')}" style="width:200px">
+    <button class="btn sm" onclick="tgAuth('${i.id}','bot')">${t('tg_login_bot')}</button>
+    <button class="btn sm" onclick="tgQrStart('${i.id}')">${t('tg_qr_login')}</button>`;
+  return `<div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap">${inner}</div>`;
 }
 async function instAct(id, act) {
   await api(`/instances/${id}/${act}`, {method:'POST'});
@@ -333,7 +403,7 @@ function liveCard(i) {
           buf = buf.slice(idx + 2);
           const m = chunk.match(/^event:\s*(.+)$/m);
           const ev = m ? m[1].trim() : '';
-          if (['qr','connected','disconnected','logged_out','pair_success'].includes(ev)) {
+          if (['qr','connected','disconnected','logged_out','pair_success','authorized'].includes(ev)) {
             setTimeout(refreshInstances, 300);
           }
           if (ev === 'qr') setTimeout(() => showQr(i.id), 300);
@@ -348,12 +418,22 @@ async function refreshInstances() {
   knownInstances = list.map(i => i.id).sort();
   renderInstanceChips();
   const el = document.getElementById('inst_list');
+  const platBadge = i => i.platform === 'telegram'
+    ? '<span class="pill" style="background:rgb(139 233 253/.14);color:var(--cyan);border:1px solid rgb(139 233 253/.3)">telegram</span>'
+    : '<span class="pill" style="background:rgb(80 250 123/.12);color:var(--green);border:1px solid rgb(80 250 123/.3)">whatsapp</span>';
+  const meLabel = i => {
+    if (!i.me) return t('unpaired');
+    if (i.platform === 'telegram') return i.me.username ? '@'+i.me.username : (i.me.phone || i.me.user_id || '');
+    return i.me.jid || '';
+  };
   el.innerHTML = list.map(i => `
     <div class="card">
       <div class="row">
         <b>${esc(i.id)}</b>
+        ${platBadge(i)}
+        ${i.label ? `<span class="muted">${esc(i.label)}</span>` : ''}
         <span class="pill ${i.state}">${i.state}</span>
-        <span class="jid">${esc(i.me?.jid || t('unpaired'))}</span>
+        <span class="jid">${esc(meLabel(i))}</span>
         <span style="flex:1"></span>
         <button class="btn sm" onclick="instAct('${i.id}','connect')">${t('connect')}</button>
         <button class="btn sm" onclick="instAct('${i.id}','disconnect')">${t('disconnect')}</button>
@@ -364,6 +444,7 @@ async function refreshInstances() {
       <div class="row" style="margin-top:8px">
         <div id="qr_${i.id}"></div>
       </div>
+      ${tgAuthForm(i)}
       <div class="row" style="margin-top:10px">
         <input id="wh_${i.id}" placeholder="${t('webhook_url_ph')}" value="${esc(i.webhook_url || '')}" style="flex:2">
         <input id="ws_${i.id}" placeholder="${t('webhook_secret_ph')}" style="flex:1">

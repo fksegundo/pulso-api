@@ -18,6 +18,10 @@ pub struct Config {
     pub allow_private_urls: bool,
     /// formato JSON para logs (`PULSO_LOG_FORMAT=json`)
     pub log_json: bool,
+    /// credenciais de API do Telegram — default do servidor para instâncias
+    /// que não trazem as próprias (`PULSO_TG_API_ID` / `PULSO_TG_API_HASH`)
+    pub tg_api_id: Option<i32>,
+    pub tg_api_hash: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -36,6 +40,11 @@ impl std::fmt::Debug for Config {
             .field("cors_origins", &self.cors_origins)
             .field("allow_private_urls", &self.allow_private_urls)
             .field("log_json", &self.log_json)
+            .field("tg_api_id", &self.tg_api_id)
+            .field(
+                "tg_api_hash",
+                &self.tg_api_hash.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -97,6 +106,8 @@ impl Config {
             allow_private_urls: env("PULSO_ALLOW_PRIVATE_URLS")
                 .is_some_and(|v| v == "true" || v == "1"),
             log_json: env("PULSO_LOG_FORMAT").is_some_and(|v| v.eq_ignore_ascii_case("json")),
+            tg_api_id: env("PULSO_TG_API_ID").and_then(|v| v.parse().ok()),
+            tg_api_hash: env("PULSO_TG_API_HASH"),
         })
     }
 }
