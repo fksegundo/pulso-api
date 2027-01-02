@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.95"
-description = "API HTTP multi-conta para o Pulso (WhatsApp): OAuth2, webhooks, SSE e painel admin"
+description = "API HTTP multi-conta e multi-plataforma (WhatsApp + Telegram) para o Pulso: OAuth2, webhooks, SSE e painel admin"
 
 [features]
 default = ["admin-ui"]
@@ -29,8 +29,8 @@ tower-http = { version = "0.6", features = ["trace", "cors"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.35", features = ["bundled"] }
-jsonwebtoken = "9"
-argon2 = "0.5"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+argon2 = "0.6"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
@@ -38,7 +38,7 @@ getrandom = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots"] }
 subtle = "2"
 url = "2"
-utoipa = { version = "5", features = ["axum_extras"] }
+utoipa = { version = "6", features = ["axum_extras"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 serde_urlencoded = "0.7"
 mime_guess = "2"

@@ -43,6 +43,24 @@ fn wa_only(handle: &crate::instance::InstanceHandle, op: &str) -> ApiResult<rz_c
         .ok_or_else(|| ApiError::unprocessable(format!("{op} não existe no telegram")))
 }
 
+/// Resolve identificadores amigáveis (telefone pelado, `@username`, `tg:...`, JID)
+/// para o formato canônico da plataforma.
+async fn resolve_target(handle: &crate::instance::InstanceHandle, raw: &str) -> String {
+    handle
+        .backend
+        .resolve_chat(raw)
+        .await
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+/// Bloqueia envio para conversas/canais marcados como somente leitura (`@newsletter`).
+fn ensure_writable(handle: &crate::instance::InstanceHandle, chat: &str) -> ApiResult<()> {
+    if handle.store.chat_is_read_only(chat) {
+        return Err(ApiError::unprocessable("conversa ou canal somente leitura"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct SendText {
     /// Bare digits (`5511999999999`), full JID (`...@s.whatsapp.net`) or group (`...@g.us`).
@@ -80,13 +98,8 @@ pub async fn send_text(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    // resolve identificadores amigáveis (telefone pelado, @username) para
-    // o identificador canônico da plataforma antes de enviar
-    let to = handle
-        .backend
-        .resolve_chat(&body.to)
-        .await
-        .unwrap_or_else(|_| body.to.clone());
+    let to = resolve_target(&handle, &body.to).await;
+    ensure_writable(&handle, &to)?;
     let result = match &body.reply_to {
         Some(quoted) => handle.backend.send_reply(&to, &body.text, quoted).await,
         None => handle.backend.send_text(&to, &body.text).await,
@@ -208,11 +221,8 @@ pub async fn send_media(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let to = handle
-        .backend
-        .resolve_chat(&body.to)
-        .await
-        .unwrap_or_else(|_| body.to.clone());
+    let to = resolve_target(&handle, &body.to).await;
+    ensure_writable(&handle, &to)?;
     let (data, mime) =
         resolve_media(&state.manager.http, &body, state.config.allow_private_urls).await?;
     use rz_hub::MediaKind as K;
@@ -277,10 +287,11 @@ pub async fn react(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
+    let to = resolve_target(&handle, &body.to).await;
     let _ = (&body.target_sender, body.from_me); // o backend resolve o remetente pelo store
     handle
         .backend
-        .send_reaction(&body.to, &body.msg_id, &body.emoji)
+        .send_reaction(&to, &body.msg_id, &body.emoji)
         .await
         .map_err(upstream)?;
     Ok(Json(json!({"ok": true})))
@@ -312,9 +323,10 @@ pub async fn edit(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
+    let to = resolve_target(&handle, &body.to).await;
     handle
         .backend
-        .edit_message(&body.to, &body.msg_id, &body.text)
+        .edit_message(&to, &body.msg_id, &body.text)
         .await
         .map_err(upstream)?;
     let msg_id = body.msg_id.clone();
@@ -353,9 +365,10 @@ pub async fn revoke(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
+    let to = resolve_target(&handle, &body.to).await;
     handle
         .backend
-        .delete_messages(&body.to, std::slice::from_ref(&body.msg_id), true)
+        .delete_messages(&to, std::slice::from_ref(&body.msg_id), true)
         .await
         .map_err(upstream)?;
     let msg_id = body.msg_id.clone();
@@ -389,7 +402,9 @@ pub async fn send_contact(
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
     let client = wa_only(&handle, "cartão de contato")?;
-    let jid = parse_jid(&body.to)?;
+    let to = resolve_target(&handle, &body.to).await;
+    ensure_writable(&handle, &to)?;
+    let jid = parse_jid(&to)?;
     let msg_id = rz_client::send_contact(&client, &jid, &body.display_name, &body.phone)
         .await
         .map_err(|e| upstream(rz_hub::HubError::WhatsApp(e)))?;
@@ -423,9 +438,10 @@ pub async fn send_gif(
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:send")?;
     let handle = state.instance(&auth, &id)?;
-    let jid = body.to.clone();
+    let to = resolve_target(&handle, &body.to).await;
+    ensure_writable(&handle, &to)?;
     let media_req = SendMedia {
-        to: body.to,
+        to: to.clone(),
         kind: "video".into(),
         base64: body.base64,
         url: body.url,
@@ -442,7 +458,7 @@ pub async fn send_gif(
     let msg_id = handle
         .backend
         .send_media(
-            &jid.to_string(),
+            &to,
             rz_hub::MediaKind::Gif,
             &data,
             body.caption.as_deref().unwrap_or(""),
@@ -538,6 +554,9 @@ pub struct ForwardMessages {
     /// Ids das mensagens na instância de origem (path `{id}`).
     #[schema(example = json!(["3EB0A1B2C3D4E5F6"]))]
     pub msg_ids: Vec<String>,
+    /// Chat de origem opcional — recomendado no Telegram onde `msg_id` numérico se repete entre chats.
+    #[serde(default)]
+    pub from_chat: Option<String>,
     /// Instância de destino — omitida = mesma instância da origem.
     #[schema(example = "telegram-bot")]
     pub to_instance: Option<String>,
@@ -587,10 +606,21 @@ pub async fn forward(
         .resolve_chat(&body.to_chat)
         .await
         .map_err(|e| ApiError::bad_request(format!("chat de destino inválido: {e}")))?;
-    let mut outcomes = Vec::with_capacity(body.msg_ids.len());
+    ensure_writable(&dest, &to_chat)?;
+    let from_chat = match &body.from_chat {
+        Some(raw) if !raw.trim().is_empty() => Some(resolve_target(&source, raw).await),
+        _ => None,
+    };
+    let mut outcomes = Vec::new();
     for msg_id in &body.msg_ids {
-        let result =
-            rz_hub::forward_between(&source.backend, &dest.backend, msg_id, &to_chat).await;
+        let result = rz_hub::forward_between_in_chat(
+            &source.backend,
+            &dest.backend,
+            from_chat.as_deref(),
+            msg_id,
+            &to_chat,
+        )
+        .await;
         outcomes.push(match result {
             Ok(dest_id) => json!({
                 "source_msg_id": msg_id,

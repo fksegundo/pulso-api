@@ -6,7 +6,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -103,10 +104,8 @@ fn argon() -> Argon2<'static> {
 }
 
 pub fn hash_secret(secret: &str) -> ApiResult<String> {
-    let salt = SaltString::encode_b64(&random_bytes::<16>()?)
-        .map_err(|e| ApiError::internal(format!("salt: {e}")))?;
     argon()
-        .hash_password(secret.as_bytes(), &salt)
+        .hash_password(secret.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| ApiError::internal(format!("argon2: {e}")))
 }

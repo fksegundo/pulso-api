@@ -11,7 +11,7 @@ use crate::{auth::routes as a, routes::*};
     info(
         title = "pulso-api",
         version = "0.2.0",
-        description = "Multi-account WhatsApp HTTP API built on [pulso](https://github.com/fksegundo/pulso).\n\
+        description = "Multi-account, multi-platform (WhatsApp + Telegram) HTTP API built on [pulso](https://github.com/fksegundo/pulso).\n\
 \n\
 ## Authentication\n\
 Two credential types share the same authorization engine:\n\
@@ -85,6 +85,9 @@ HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) wi
         chats::backfill,
         chats::mark_read,
         chats::typing,
+        chats::set_pin,
+        chats::set_mute,
+        chats::chat_media,
         chats::download_media,
         chats::list_all,
         chats::search_all,
@@ -100,6 +103,7 @@ HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) wi
         groups::leave,
         groups::description,
         events::sse,
+        events::sse_all,
         events::webhook_test,
         events::webhook_deliveries,
         events::webhook_retry,
@@ -129,6 +133,8 @@ HMAC-SHA256 (`X-Pulso-Signature-256: sha256=<hex>` over `<timestamp>.<body>`) wi
         messages::ForwardMessages,
         chats::MarkRead,
         chats::TypingState,
+        chats::PinChat,
+        chats::MuteChat,
         contacts::CheckNumbers,
         groups::CreateGroup,
         groups::SetSubject,

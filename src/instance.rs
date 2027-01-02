@@ -56,6 +56,8 @@ pub struct InstanceHandle {
     pub qr: RwLock<Option<(String, Instant)>>,
     /// fã SSE: cada evento já serializado com {event, instance, platform, ts, ...}
     pub sse: broadcast::Sender<Value>,
+    /// barramento global multi-instância (alimenta GET /events)
+    pub global_sse: broadcast::Sender<Value>,
     pub webhook: RwLock<WebhookCfg>,
     /// eventos filtrados prontos para o dispatcher de webhook
     pub webhook_tx: mpsc::Sender<Value>,
@@ -121,11 +123,27 @@ async fn consume_events(handle: Arc<InstanceHandle>) {
                             rz_client::Event::PairSuccess { .. } | rz_client::Event::Connected => {
                                 *handle.qr.write().unwrap_or_else(|e| e.into_inner()) = None;
                                 handle.set_state(InstanceState::Connected);
+                                let ev_state = rz_hub::AccountEvent::StateChanged {
+                                    account: account.clone(),
+                                    platform,
+                                    state: rz_hub::AccountState::Connected,
+                                };
+                                if !publish(&handle, Some(ev_state)) {
+                                    return;
+                                }
                             }
                             rz_client::Event::Disconnected { .. } => {
                                 *handle.qr.write().unwrap_or_else(|e| e.into_inner()) = None;
                                 if handle.state() != InstanceState::LoggedOut {
                                     handle.set_state(InstanceState::Disconnected);
+                                    let ev_state = rz_hub::AccountEvent::StateChanged {
+                                        account: account.clone(),
+                                        platform,
+                                        state: rz_hub::AccountState::Disconnected,
+                                    };
+                                    if !publish(&handle, Some(ev_state)) {
+                                        return;
+                                    }
                                 }
                             }
                             rz_client::Event::LoggedOut => {
@@ -166,33 +184,95 @@ async fn consume_events(handle: Arc<InstanceHandle>) {
                             }
                             rz_telegram::TgEvent::StateChanged(st) => {
                                 use rz_telegram::TgState as S;
-                                let mapped = match st {
-                                    S::Connecting => Some(InstanceState::Connecting),
-                                    S::Disconnected => Some(InstanceState::Disconnected),
-                                    S::AwaitingPhone => Some(InstanceState::TgAwaitingPhone),
-                                    S::AwaitingCode { .. } => Some(InstanceState::TgAwaitingCode),
-                                    S::AwaitingPassword { .. } => {
-                                        Some(InstanceState::TgAwaitingPassword)
-                                    }
-                                    S::AwaitingQrScan => Some(InstanceState::Qr),
+                                let (mapped, hub_ev) = match st {
+                                    S::Connecting => (
+                                        Some(InstanceState::Connecting),
+                                        Some(rz_hub::AccountEvent::StateChanged {
+                                            account: account.clone(),
+                                            platform,
+                                            state: rz_hub::AccountState::Connecting,
+                                        }),
+                                    ),
+                                    S::Disconnected => (
+                                        Some(InstanceState::Disconnected),
+                                        Some(rz_hub::AccountEvent::StateChanged {
+                                            account: account.clone(),
+                                            platform,
+                                            state: rz_hub::AccountState::Disconnected,
+                                        }),
+                                    ),
+                                    S::AwaitingPhone => (
+                                        Some(InstanceState::TgAwaitingPhone),
+                                        Some(rz_hub::AccountEvent::TgAuthState {
+                                            account: account.clone(),
+                                            state: rz_hub::AccountState::TgAwaitingPhone,
+                                        }),
+                                    ),
+                                    S::AwaitingCode { phone, code_type } => (
+                                        Some(InstanceState::TgAwaitingCode),
+                                        Some(rz_hub::AccountEvent::TgAuthState {
+                                            account: account.clone(),
+                                            state: rz_hub::AccountState::TgAwaitingCode {
+                                                phone: phone.clone(),
+                                                code_type: code_type.clone(),
+                                            },
+                                        }),
+                                    ),
+                                    S::AwaitingPassword { hint } => (
+                                        Some(InstanceState::TgAwaitingPassword),
+                                        Some(rz_hub::AccountEvent::TgAuthState {
+                                            account: account.clone(),
+                                            state: rz_hub::AccountState::TgAwaitingPassword {
+                                                hint: hint.clone(),
+                                            },
+                                        }),
+                                    ),
+                                    S::AwaitingQrScan => (
+                                        Some(InstanceState::Qr),
+                                        Some(rz_hub::AccountEvent::TgAuthState {
+                                            account: account.clone(),
+                                            state: rz_hub::AccountState::TgAwaitingQrScan,
+                                        }),
+                                    ),
                                     S::Connected => {
                                         *handle.qr.write().unwrap_or_else(|e| e.into_inner()) =
                                             None;
-                                        Some(InstanceState::Connected)
+                                        (
+                                            Some(InstanceState::Connected),
+                                            Some(rz_hub::AccountEvent::StateChanged {
+                                                account: account.clone(),
+                                                platform,
+                                                state: rz_hub::AccountState::Connected,
+                                            }),
+                                        )
                                     }
                                     S::LoggedOut => {
                                         *handle.qr.write().unwrap_or_else(|e| e.into_inner()) =
                                             None;
-                                        Some(InstanceState::LoggedOut)
+                                        // Evita duplicar LoggedOut quando TgEvent::LoggedOut também é emitido
+                                        (Some(InstanceState::LoggedOut), None)
                                     }
                                 };
                                 if let Some(m) = mapped {
                                     handle.set_state(m);
                                 }
+                                if let Some(ev_st) = hub_ev {
+                                    if !publish(&handle, Some(ev_st)) {
+                                        return;
+                                    }
+                                }
                             }
                             rz_telegram::TgEvent::Authorized { .. } => {
                                 *handle.qr.write().unwrap_or_else(|e| e.into_inner()) = None;
                                 handle.set_state(InstanceState::Connected);
+                                let ev_st = rz_hub::AccountEvent::StateChanged {
+                                    account: account.clone(),
+                                    platform,
+                                    state: rz_hub::AccountState::Connected,
+                                };
+                                if !publish(&handle, Some(ev_st)) {
+                                    return;
+                                }
                             }
                             rz_telegram::TgEvent::LoggedOut => {
                                 *handle.qr.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -234,6 +314,7 @@ fn publish(handle: &Arc<InstanceHandle>, translated: Option<rz_hub::AccountEvent
         obj.insert("ts".into(), Value::from(now()));
     }
     let _ = handle.sse.send(payload.clone());
+    let _ = handle.global_sse.send(payload.clone());
     let wants = {
         let cfg = handle.webhook.read().unwrap_or_else(|e| e.into_inner());
         cfg.url.is_some() && (cfg.events.is_empty() || cfg.events.iter().any(|e| e == name))
@@ -249,6 +330,7 @@ fn publish(handle: &Arc<InstanceHandle>, translated: Option<rz_hub::AccountEvent
 
 /// Abre uma instância: diretório próprio, `session.db` com flock e o
 /// backend da plataforma correspondente.
+#[allow(clippy::too_many_arguments)]
 pub fn open_instance(
     data_dir: &std::path::Path,
     row: &InstanceRow,
@@ -257,6 +339,7 @@ pub fn open_instance(
     allow_private_urls: bool,
     server_tg_api_id: Option<i32>,
     server_tg_api_hash: Option<&str>,
+    global_sse: broadcast::Sender<Value>,
 ) -> crate::error::ApiResult<Arc<InstanceHandle>> {
     use crate::error::ApiError;
     let dir = data_dir.join("instances").join(&row.id);
@@ -326,6 +409,7 @@ pub fn open_instance(
         state: RwLock::new(InstanceState::Disconnected),
         qr: RwLock::new(None),
         sse,
+        global_sse,
         webhook: RwLock::new(WebhookCfg {
             url: row.webhook_url.clone(),
             secret: row.webhook_secret.clone(),
