@@ -32,6 +32,8 @@ pub struct InstanceManager {
     /// credenciais telegram do servidor — fallback para instâncias sem as próprias
     pub tg_api_id: Option<i32>,
     pub tg_api_hash: Option<String>,
+    /// barramento global SSE multi-instância
+    pub events: tokio::sync::broadcast::Sender<serde_json::Value>,
     handles: RwLock<HashMap<String, Arc<InstanceHandle>>>,
 }
 
@@ -43,6 +45,7 @@ impl InstanceManager {
         tg_api_id: Option<i32>,
         tg_api_hash: Option<String>,
     ) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(1024);
         Self {
             data_dir,
             http: reqwest::Client::builder()
@@ -54,6 +57,7 @@ impl InstanceManager {
             allow_private_urls,
             tg_api_id,
             tg_api_hash,
+            events,
             handles: RwLock::new(HashMap::new()),
         }
     }
@@ -104,6 +108,7 @@ impl InstanceManager {
             self.allow_private_urls,
             self.tg_api_id,
             self.tg_api_hash.as_deref(),
+            self.events.clone(),
         )?;
         map.insert(row.id.clone(), Arc::clone(&handle));
         Ok(handle)

@@ -108,12 +108,10 @@ pub fn issue_jwt(secret: &[u8], grant: &Grant, ttl_secs: u64) -> ApiResult<(Stri
         iat: now,
         exp: now + ttl_secs,
     };
-    let token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
-    )
-    .map_err(|e| ApiError::internal(format!("jwt: {e}")))?;
+    let key = jsonwebtoken::EncodingKey::from_secret(secret)
+        .map_err(|e| ApiError::internal(format!("jwt key: {e}")))?;
+    let token = jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key)
+        .map_err(|e| ApiError::internal(format!("jwt: {e}")))?;
     Ok((token, ttl_secs))
 }
 
@@ -126,9 +124,11 @@ pub fn resolve(db: &Db, jwt_secret: &[u8], credential: &str) -> ApiResult<Grant>
             .verify_api_key(credential)?
             .ok_or_else(|| ApiError::unauthorized("api key inválida, revogada ou expirada"));
     }
+    let key = jsonwebtoken::DecodingKey::from_secret(jwt_secret)
+        .map_err(|_| ApiError::unauthorized("token inválido ou expirado"))?;
     let data = jsonwebtoken::decode::<Claims>(
         credential,
-        &jsonwebtoken::DecodingKey::from_secret(jwt_secret),
+        &key,
         &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
     )
     .map_err(|_| ApiError::unauthorized("token inválido ou expirado"))?;

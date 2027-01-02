@@ -18,10 +18,56 @@ fn store_err(e: rz_store::StoreError) -> ApiError {
     ApiError::internal("erro interno ao acessar armazenamento local")
 }
 
+fn enrich_chat(
+    store: &rz_store::Store,
+    chat: &rz_store::ChatSummary,
+    extra: Option<(&str, &str, Option<&str>)>,
+) -> Value {
+    let mut v = serde_json::to_value(chat).unwrap_or(Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        let (_, mute_until) = store.chat_meta(&chat.jid).unwrap_or((false, 0));
+        let read_only = store.chat_is_read_only(&chat.jid);
+        obj.insert("mute_until".into(), json!(mute_until));
+        obj.insert("read_only".into(), json!(read_only));
+        if let Some((inst, platform, label)) = extra {
+            obj.insert("instance".into(), json!(inst));
+            obj.insert("platform".into(), json!(platform));
+            if let Some(l) = label {
+                obj.insert("instance_label".into(), json!(l));
+            }
+        }
+    }
+    v
+}
+
+fn message_mentions(
+    store: &rz_store::Store,
+    platform: rz_hub::Platform,
+    m: &rz_store::StoredMessage,
+) -> Vec<String> {
+    match platform {
+        rz_hub::Platform::WhatsApp => m
+            .raw
+            .as_deref()
+            .map(rz_client::extract_mentioned_jids)
+            .unwrap_or_default(),
+        rz_hub::Platform::Telegram => {
+            let key = format!("tg:mentions:{}:{}", m.chat_jid, m.msg_id);
+            store
+                .kv_get(&key)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Vec<(i32, i32, String)>>(&bytes).ok())
+                .map(|pairs| pairs.into_iter().map(|(_, _, pk)| pk).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
 #[utoipa::path(
     get, path = "/instances/{id}/chats",
     summary = "List chats",
-    description = "Returns the instance's conversations from the local store, pinned first then most recent. Each summary carries the JID, display name, last message preview, unread count and timestamps. Populated by the initial pairing sync and by live traffic. **Scope:** `messages:read`.",
+    description = "Returns the instance's conversations from the local store, pinned first then most recent. Each summary carries the JID, display name, unread count, pin/mute metadata (`pinned`, `mute_until`), `read_only` flag and timestamps. **Scope:** `messages:read`.",
     params(("id" = String, Path, description = "Instance id")),
     responses((status = 200, description = "Chats ordered by pin/recency")),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
@@ -34,7 +80,11 @@ pub async fn list(
     auth.require("messages:read")?;
     let handle = state.instance(&auth, &id)?;
     let chats = handle.store.list_chats().map_err(store_err)?;
-    Ok(Json(json!({"chats": chats})))
+    let enriched: Vec<Value> = chats
+        .iter()
+        .map(|c| enrich_chat(&handle.store, c, None))
+        .collect();
+    Ok(Json(json!({"chats": enriched})))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -65,7 +115,20 @@ pub async fn messages(
         .store
         .messages_for_chat(&jid, q.limit.unwrap_or(50).min(500), q.before)
         .map_err(store_err)?;
-    Ok(Json(json!({"messages": msgs})))
+    let items: Vec<Value> = msgs
+        .iter()
+        .map(|m| {
+            let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+            let mentions = message_mentions(&handle.store, handle.platform, m);
+            if !mentions.is_empty() {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("mentions".into(), json!(mentions));
+                }
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({"messages": items})))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -130,6 +193,13 @@ pub async fn backfill(
     let handle = state.instance(&auth, &id)?;
     match handle.backend.as_whatsapp() {
         Some(client) => {
+            if jid.ends_with("@newsletter") {
+                let n = client
+                    .fetch_newsletter_messages(&jid, 50)
+                    .await
+                    .map_err(|e| ApiError::upstream(e.to_string()))?;
+                return Ok(Json(json!({"requested": true, "imported": n})));
+            }
             let msgs = handle
                 .store
                 .messages_for_chat(&jid, 40, None)
@@ -150,7 +220,7 @@ pub async fn backfill(
             Ok(Json(json!({"requested": true})))
         }
         None => {
-            // telegram pagina a nuvem diretamente — sem âncora nem telefone
+            // telegram pagina a nuvem diretamente a partir do msg_id mais antigo local
             let n = handle
                 .backend
                 .backfill(&jid, 50)
@@ -237,10 +307,115 @@ pub async fn typing(
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct PinChat {
+    /// `true` to pin the chat at the top, `false` to unpin.
+    pub pinned: bool,
+}
+
 #[utoipa::path(
-    get, path = "/instances/{id}/messages/{msg_id}/media",
+    patch, path = "/instances/{id}/chats/{jid}/pin", request_body = PinChat,
+    summary = "Pin or unpin a chat",
+    description = "Updates the pinned state locally and syncs remotely when supported by the platform (Telegram). **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID or Telegram peer key")),
+    responses((status = 200, description = "Pin state updated")),
+    tag = "chats", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn set_pin(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, jid)): Path<(String, String)>,
+    Json(body): Json<PinChat>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    let handle = state.instance(&auth, &id)?;
+    handle
+        .backend
+        .set_chat_pinned(&jid, body.pinned)
+        .await
+        .map_err(|e| ApiError::upstream(e.to_string()))?;
+    Ok(Json(json!({"ok": true, "pinned": body.pinned})))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct MuteChat {
+    /// Unix timestamp until notifications are muted (`0` unmutes, `i64::MAX` mutes indefinitely).
+    pub mute_until: i64,
+}
+
+#[utoipa::path(
+    patch, path = "/instances/{id}/chats/{jid}/mute", request_body = MuteChat,
+    summary = "Mute or unmute a chat",
+    description = "Updates notification mute settings locally and syncs remotely when supported by the platform (Telegram). **Scope:** `messages:send`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID or Telegram peer key")),
+    responses((status = 200, description = "Mute setting updated")),
+    tag = "chats", security(("bearer" = ["messages:send"]), ("api_key" = []))
+)]
+pub async fn set_mute(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, jid)): Path<(String, String)>,
+    Json(body): Json<MuteChat>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:send")?;
+    let handle = state.instance(&auth, &id)?;
+    handle
+        .backend
+        .set_chat_mute(&jid, body.mute_until)
+        .await
+        .map_err(|e| ApiError::upstream(e.to_string()))?;
+    Ok(Json(json!({"ok": true, "mute_until": body.mute_until})))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct ChatMediaQuery {
+    /// Optional media kind filter (`image`, `video`, `audio`, `document`, `sticker`).
+    pub kind: Option<String>,
+    /// Optional text filter matched against caption/filename.
+    pub q: Option<String>,
+    /// Page size (default 50, max 200).
+    pub limit: Option<u32>,
+    /// Offset for pagination.
+    pub offset: Option<u32>,
+}
+
+#[utoipa::path(
+    get, path = "/instances/{id}/chats/{jid}/media", params(ChatMediaQuery),
+    summary = "List media messages in a chat",
+    description = "Lists media messages stored for a conversation with optional `kind` and caption/filename search filters. **Scope:** `messages:read`.",
+    params(("id" = String, Path, description = "Instance id"), ("jid" = String, Path, description = "Chat JID or Telegram peer key")),
+    responses((status = 200, description = "Media messages in the chat")),
+    tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
+)]
+pub async fn chat_media(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((id, jid)): Path<(String, String)>,
+    Query(q): Query<ChatMediaQuery>,
+) -> ApiResult<Json<Value>> {
+    auth.require("messages:read")?;
+    let handle = state.instance(&auth, &id)?;
+    let limit = q.limit.unwrap_or(50).min(200);
+    let offset = q.offset.unwrap_or(0);
+    let items = handle
+        .store
+        .chat_media_messages(&jid, q.kind.as_deref(), q.q.as_deref(), limit, offset)
+        .map_err(store_err)?;
+    Ok(Json(json!({"media": items})))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct MediaDownloadQuery {
+    /// Optional chat identifier — recommended on Telegram where numeric `msg_id` repeats across chats.
+    pub chat: Option<String>,
+    /// Download from upstream on demand when not yet cached locally (default `true`).
+    pub download: Option<bool>,
+}
+
+#[utoipa::path(
+    get, path = "/instances/{id}/messages/{msg_id}/media", params(MediaDownloadQuery),
     summary = "Download received media",
-    description = "Returns the decrypted media file stored locally for a message. Returns 404 when the message has no media or has not been downloaded yet. **Scope:** `messages:read`.",
+    description = "Returns the decrypted media file for a message. When not yet present locally and `download=true` (default), fetches it on demand from the source platform. **Scope:** `messages:read`.",
     params(("id" = String, Path, description = "Instance id"), ("msg_id" = String, Path, description = "Message ID")),
     responses(
         (status = 200, description = "Decrypted media bytes"),
@@ -252,17 +427,28 @@ pub async fn download_media(
     State(state): State<AppState>,
     auth: Auth,
     Path((id, msg_id)): Path<(String, String)>,
+    Query(q): Query<MediaDownloadQuery>,
 ) -> ApiResult<impl axum::response::IntoResponse> {
     auth.require("messages:read")?;
     let handle = state.instance(&auth, &id)?;
-    let msg = handle
-        .store
-        .message_by_id(&msg_id)
-        .map_err(store_err)?
-        .ok_or_else(|| ApiError::not_found("mensagem não encontrada"))?;
-    let path_str = msg
-        .media_path
-        .ok_or_else(|| ApiError::not_found("mensagem sem mídia baixada"))?;
+    let msg = match q.chat.as_deref().filter(|c| !c.trim().is_empty()) {
+        Some(chat) => handle
+            .store
+            .message_by_chat_and_id(chat, &msg_id)
+            .map_err(store_err)?,
+        None => handle.store.message_by_id(&msg_id).map_err(store_err)?,
+    }
+    .ok_or_else(|| ApiError::not_found("mensagem não encontrada"))?;
+    let should_download = q.download.unwrap_or(true);
+    let path_str = match msg.media_path.filter(|p| std::path::Path::new(p).exists()) {
+        Some(p) => p,
+        None if should_download => handle
+            .backend
+            .download_media(&msg.chat_jid, &msg.msg_id)
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?,
+        None => return Err(ApiError::not_found("mensagem sem mídia baixada")),
+    };
     let canonical = std::fs::canonicalize(&path_str)
         .map_err(|_| ApiError::not_found("arquivo de mídia não encontrado em disco"))?;
     let allowed = std::fs::canonicalize(handle.dir.join("media")).ok();
@@ -299,37 +485,69 @@ fn visible_instances(state: &AppState, auth: &Auth) -> ApiResult<Vec<crate::db::
         .collect())
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct GlobalChatsQuery {
+    /// Filter by platform (`whatsapp` or `telegram`).
+    pub platform: Option<String>,
+    /// Filter by instance ID.
+    pub instance: Option<String>,
+}
+
+fn validate_platform_filter(raw: Option<String>) -> ApiResult<Option<String>> {
+    match raw.map(|p| p.trim().to_ascii_lowercase()) {
+        Some(p) if !matches!(p.as_str(), "whatsapp" | "telegram") => Err(ApiError::bad_request(
+            "platform deve ser whatsapp ou telegram",
+        )),
+        other => Ok(other),
+    }
+}
+
 #[utoipa::path(
-    get, path = "/chats",
+    get, path = "/chats", params(GlobalChatsQuery),
     summary = "List chats across all instances",
-    description = "Unified inbox: merges the conversation lists of every instance the credential can access — WhatsApp and Telegram side by side. Each entry carries `instance` and `platform` so clients can route follow-up calls to the right instance. **Scope:** `messages:read`.",
-    responses((status = 200, description = "Chats merged across instances, most recent first")),
+    description = "Unified inbox: merges the conversation lists of every instance the credential can access — WhatsApp and Telegram side by side. Filter optionally by `platform` or `instance`. Each entry carries `instance`, `platform`, `mute_until` and `read_only`. **Scope:** `messages:read`.",
+    responses((status = 200, description = "Chats merged across instances, pinned first then most recent")),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
 )]
-pub async fn list_all(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<Value>> {
+pub async fn list_all(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(q): Query<GlobalChatsQuery>,
+) -> ApiResult<Json<Value>> {
     auth.require("messages:read")?;
+    let platform_filter = validate_platform_filter(q.platform)?;
+    let inst_filter = q.instance.filter(|s| !s.trim().is_empty());
     let mut all: Vec<Value> = Vec::new();
     for row in visible_instances(&state, &auth)? {
+        if platform_filter
+            .as_deref()
+            .is_some_and(|p| p != row.platform)
+        {
+            continue;
+        }
+        if inst_filter.as_deref().is_some_and(|i| i != row.id) {
+            continue;
+        }
         let Ok(handle) = state.manager.ensure(&row) else {
             continue; // instância com flock em outro processo não derruba a listagem
         };
         let Ok(chats) = handle.store.list_chats() else {
             continue;
         };
-        for chat in chats {
-            let mut v = serde_json::to_value(&chat).unwrap_or(Value::Null);
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("instance".into(), json!(row.id));
-                obj.insert("platform".into(), json!(row.platform));
-                if let Some(label) = &row.label {
-                    obj.insert("instance_label".into(), json!(label));
-                }
-            }
-            all.push(v);
+        for chat in &chats {
+            all.push(enrich_chat(
+                &handle.store,
+                chat,
+                Some((&row.id, &row.platform, row.label.as_deref())),
+            ));
         }
     }
-    // mais recentes primeiro — pin só ordena dentro de cada instância
-    all.sort_by_key(|c| std::cmp::Reverse(c.get("last_ts").and_then(|t| t.as_i64()).unwrap_or(0)));
+    all.sort_by_key(|c| {
+        (
+            !c.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+            std::cmp::Reverse(c.get("last_ts").and_then(Value::as_i64).unwrap_or(0)),
+        )
+    });
     Ok(Json(json!({"chats": all})))
 }
 
@@ -337,6 +555,10 @@ pub async fn list_all(State(state): State<AppState>, auth: Auth) -> ApiResult<Js
 pub struct GlobalSearchQuery {
     /// FTS5 query text.
     pub q: String,
+    /// Filter by platform (`whatsapp` or `telegram`).
+    pub platform: Option<String>,
+    /// Filter by instance ID.
+    pub instance: Option<String>,
     /// Max results per instance (default 20, max 100).
     pub limit: Option<u32>,
 }
@@ -344,7 +566,7 @@ pub struct GlobalSearchQuery {
 #[utoipa::path(
     get, path = "/messages/search", params(GlobalSearchQuery),
     summary = "Search messages across all instances",
-    description = "Full-text search aggregated over every instance the credential can access. Results carry `instance` and `platform` for routing. **Scope:** `messages:read`.",
+    description = "Full-text search aggregated over every instance the credential can access. Filter optionally by `platform` or `instance`. Results carry `instance` and `platform` for routing. **Scope:** `messages:read`.",
     responses((status = 200, description = "Matching messages across instances")),
     tag = "chats", security(("bearer" = ["messages:read"]), ("api_key" = []))
 )]
@@ -354,9 +576,20 @@ pub async fn search_all(
     Query(q): Query<GlobalSearchQuery>,
 ) -> ApiResult<Json<Value>> {
     auth.require("messages:read")?;
+    let platform_filter = validate_platform_filter(q.platform)?;
+    let inst_filter = q.instance.filter(|s| !s.trim().is_empty());
     let limit = q.limit.unwrap_or(20).min(100);
     let mut all: Vec<Value> = Vec::new();
     for row in visible_instances(&state, &auth)? {
+        if platform_filter
+            .as_deref()
+            .is_some_and(|p| p != row.platform)
+        {
+            continue;
+        }
+        if inst_filter.as_deref().is_some_and(|i| i != row.id) {
+            continue;
+        }
         let Ok(handle) = state.manager.ensure(&row) else {
             continue;
         };

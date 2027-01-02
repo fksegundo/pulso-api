@@ -68,7 +68,131 @@ pub async fn sse(
                 Err(_) => return None, // lagged: cliente reconecta
             };
             let ev_name = payload.get("event").and_then(|e| e.as_str()).unwrap_or("");
-            if !can_see_pairing && matches!(ev_name, "qr" | "pair_success" | "pair_error") {
+            if !can_see_pairing
+                && matches!(
+                    ev_name,
+                    "qr" | "pair_success" | "pair_error" | "tg_auth_state"
+                )
+            {
+                return None;
+            }
+            if !names.is_empty() && !names.iter().any(|n| n == ev_name) {
+                return None;
+            }
+            if let Some(want) = &chat {
+                let ev_chat = payload.get("chat").and_then(|c| c.as_str());
+                if ev_chat != Some(want.as_str()) {
+                    return None;
+                }
+            }
+            let name = payload
+                .get("event")
+                .and_then(|e| e.as_str())
+                .unwrap_or("event")
+                .to_string();
+            Some(Ok(SseEvent::default()
+                .event(name)
+                .data(payload.to_string())))
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct GlobalEventsQuery {
+    /// CSV of instance IDs to include. Empty = all instances allowed by the credential.
+    pub instance: Option<String>,
+    /// Filter by platform (`whatsapp` or `telegram`).
+    pub platform: Option<String>,
+    /// Only events whose `chat` field matches this identifier.
+    pub chat: Option<String>,
+    /// CSV of event names (`message,receipt,...`). Empty = all events.
+    pub events: Option<String>,
+}
+
+#[utoipa::path(
+    get, path = "/events", params(GlobalEventsQuery),
+    summary = "Subscribe to live events across all instances (SSE)",
+    description = "Unified multi-instance Server-Sent Events stream across WhatsApp and Telegram instances visible to the credential. Filter by `instance`, `platform`, `chat`, and/or `events`.\n\
+\n\
+**Scope:** `events:subscribe`. Pairing/auth events (`qr`, `pair_success`, `pair_error`, `tg_auth_state`) require `instances:write` or `admin`.",
+    responses((status = 200, description = "Aggregated SSE stream", content_type = "text/event-stream")),
+    tag = "events", security(("bearer" = ["events:subscribe"]), ("api_key" = []))
+)]
+pub async fn sse_all(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(q): Query<GlobalEventsQuery>,
+) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>> {
+    auth.require("events:subscribe")?;
+    let names: Vec<String> = q
+        .events
+        .map(|e| {
+            e.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let wanted_instances: Vec<String> = q
+        .instance
+        .map(|e| {
+            e.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let platform = q.platform.map(|p| p.trim().to_ascii_lowercase());
+    if let Some(ref p) = platform {
+        if !matches!(p.as_str(), "whatsapp" | "telegram") {
+            return Err(ApiError::bad_request(
+                "platform deve ser whatsapp ou telegram",
+            ));
+        }
+    }
+    let chat = q.chat;
+    let is_admin = auth.grant.scopes.iter().any(|s| s == "admin");
+    let can_see_pairing = is_admin || auth.grant.scopes.iter().any(|s| s == "instances:write");
+    let allow_all_instances = is_admin || auth.grant.instances.iter().any(|i| i == "*");
+    let allowed_instances = auth.grant.instances.clone();
+    let stream = BroadcastStream::new(state.manager.events.subscribe()).filter_map(move |item| {
+        let names = names.clone();
+        let wanted_instances = wanted_instances.clone();
+        let platform = platform.clone();
+        let chat = chat.clone();
+        let allowed_instances = allowed_instances.clone();
+        async move {
+            let payload = match item {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            let ev_inst = payload
+                .get("instance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !allow_all_instances && !allowed_instances.iter().any(|i| i == ev_inst) {
+                return None;
+            }
+            if !wanted_instances.is_empty() && !wanted_instances.iter().any(|i| i == ev_inst) {
+                return None;
+            }
+            if let Some(ref want_p) = platform {
+                let ev_p = payload
+                    .get("platform")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if ev_p != want_p {
+                    return None;
+                }
+            }
+            let ev_name = payload.get("event").and_then(|e| e.as_str()).unwrap_or("");
+            if !can_see_pairing
+                && matches!(
+                    ev_name,
+                    "qr" | "pair_success" | "pair_error" | "tg_auth_state"
+                )
+            {
                 return None;
             }
             if !names.is_empty() && !names.iter().any(|n| n == ev_name) {

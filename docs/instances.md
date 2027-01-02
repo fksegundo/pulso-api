@@ -53,5 +53,16 @@ criação, ou `PULSO_TG_API_ID`/`PULSO_TG_API_HASH` como padrão do servidor
 - Eventos SSE e webhooks carregam `platform` em todos os payloads.
 - `POST /instances/{id}/messages/forward` encaminha entre instâncias —
   inclusive WhatsApp ↔ Telegram — exigindo `messages:read` na origem e
-  `messages:send` no destino. `GET /chats` e `GET /messages/search`
-  agregam todas as instâncias visíveis à credencial.
+  `messages:send` no destino. Aceita `from_chat` opcional (recomendado no
+  Telegram onde `msg_id` numérico se repete entre chats).
+- `GET /chats` e `GET /messages/search` agregam todas as instâncias visíveis
+  à credencial e aceitam filtros `?platform=whatsapp|telegram` e `?instance=<id>`.
+- `GET /events` abre um stream SSE unificado multi-instância (escopo
+  `events:subscribe`), com filtros `instance`, `platform`, `chat` e `events`.
+- `PATCH /instances/{id}/chats/{jid}/pin` e `.../mute` atualizam fixação e
+  silenciamento (sincronizando remotamente no Telegram).
+- `GET /instances/{id}/chats/{jid}/media` lista mídias da conversa (filtros
+  `kind`, `q`, `limit`, `offset`), e `GET /instances/{id}/messages/{msg_id}/media`
+  aceita `?chat=...` e baixa sob demanda (`download=true` por padrão).
+- Canais `@newsletter` somente leitura expõem `read_only: true` na listagem de
+  conversas, suportam `POST .../backfill` sem âncora e retornam `422` em tentativas de envio.
