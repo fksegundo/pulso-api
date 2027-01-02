@@ -16,7 +16,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Instala protoc (build do rz-proto)
@@ -25,8 +25,8 @@ jobs:
         run: cargo run --release -- --dump-openapi > docs/openapi.json
       - name: Gera openapi.pt-BR.json
         run: python3 docs/i18n/translate_openapi.py docs/openapi.json docs/openapi.pt-BR.json
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: docs
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         id: deployment
