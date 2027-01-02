@@ -36,7 +36,7 @@ getrandom = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots"] }
 subtle = "2"
 url = "2"
-utoipa = { version = "5", features = ["axum_extras"] }
+utoipa = { version = "6", features = ["axum_extras"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 serde_urlencoded = "0.7"
 mime_guess = "2"
